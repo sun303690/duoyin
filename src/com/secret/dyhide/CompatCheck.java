@@ -220,7 +220,7 @@ public final class CompatCheck {
                 req("CleanStorageAdapter",
                         "com.ss.android.ugc.aweme.im.business.cleanstoragepage.view.CleanStorageAdapter")));
         out.add(new Checkpoint("invite", "一起看邀请面板",
-                req("MateListSimpleSortVM.MF|B3", "MF|B3|G3|K3", 4,
+                reqTable("aweme.mate.sort", "LD(List,String,Map,*)", "MF|B3|G3|K3", 4,
                         "com.ss.android.ugc.aweme.mate.matelist.list.simplesort.MateListSimpleSortVM")));
         out.add(new Checkpoint("profileEntry", "个人主页卡片入口",
                 req("PandaCardEntriesServiceV3",

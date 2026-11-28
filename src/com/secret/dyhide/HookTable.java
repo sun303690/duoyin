@@ -61,7 +61,9 @@ public final class HookTable {
             "aweme.familiar.record\tcom.ss.android.ugc.aweme.friends.viewmodel.RawFamiliarFriendsViewModel\tXF|aG|UA|ZA|YD|aE\t-1\t好友池采集(List)",
             "aweme.friend.row\tcom.ss.android.ugc.aweme.friends.friendlist.RawFriendListItemViewHolder\tB3|G3|H3|N3\t2\t好友列表行(User,String)",
             "aweme.profile.tab\tcom.ss.android.ugc.aweme.profile.panda.PandaLiveDynamic\tLJJJLIIL|LJJJJL|LJJJJLI\t-1\t主页标签(User):List",
-            "aweme.generic.list\tcom.ss.android.ugc.aweme.common.adapter.BaseAdapter\tLJLLILLLL|LJLLJ|LJLLLL|LJLJLJ\t1\t通用列表适配器（搜索结果等兜底；41.0.0 实测）"
+            "aweme.generic.list\tcom.ss.android.ugc.aweme.common.adapter.BaseAdapter\tLJLLILLLL|LJLLJ|LJLLLL|LJLJLJ\t1\t通用列表适配器（搜索结果等兜底；41.0.0 实测）",
+            "aweme.mate.sort\tcom.ss.android.ugc.aweme.mate.matelist.list.simplesort.MateListSimpleSortVM\tLD|MF|HA\t4\t互关/一起看邀请：排序分组入参 List（41.0.0 实测 LD(List,String,Map,X)Z）",
+            "aweme.search.list\tcom.ss.android.ugc.aweme.discover.adapter.SearchBaseAdapter\tLJLLILLLL\t1\t搜索列表（用户/视频 tab 基类，41.0.0 实测）"
     };
 
     private static final String[] TABLES = {

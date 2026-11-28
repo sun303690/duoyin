@@ -5339,6 +5339,23 @@ public class MainHook {
             Xp.log(TAG + ": BaseAdapter hook failed: " + t);
         }
 
+        // 1b) 搜索页：discover.SearchBaseAdapter 与 SearchUserAdapter 各自覆写 LJLLILLLL(List)。
+        //     它们的父链是 RecyclerHeaderViewAdapter，不是 common.adapter.BaseAdapter，
+        //     所以上面那条基类 hook 对搜索结果完全无效（子类覆写后不会走父类 hook）。
+        for (String cn : new String[]{
+                "com.ss.android.ugc.aweme.discover.adapter.SearchBaseAdapter",
+                "com.ss.android.ugc.aweme.discover.adapter.SearchUserAdapter"}) {
+            try {
+                int n = hookByTable(cl, "aweme.search.list",
+                        new GenericListHook("search-list", 0), "search-list", cn,
+                        new String[]{"LJLLILLLL", "setData"}, 1);
+                Xp.log(TAG + ": search-list hooks installed " + n + " @ "
+                        + cn.substring(cn.lastIndexOf('.') + 1));
+            } catch (Throwable t) {
+                Xp.log(TAG + ": search-list hook failed: " + t);
+            }
+        }
+
         // 1a) 【v6.7 搜索源头】粉丝/关注页搜索的最上游数据源：
         //     LocalBasicUserServiceImpl.LJIIIZ(keyword, scene) -> C241510oD.LIZJ() 本地搜索缓存，
         //     返回 List<C241410oC>（元素有真实 uid 字段 LJIJ()）。
@@ -5659,11 +5676,13 @@ public class MainHook {
                     "com.ss.android.ugc.aweme.mate.matelist.list.simplesort.MateListSimpleSortVM", cl);
             // 40.8.0 HA(List,String,Map,X.07WK)；41.3.0 MF(List,String,Map,X.06CG)
             // 第4参数短混淆类名会变，用 hookByArity(4) 规避。
-            hookByArity(sortVm, new String[]{"MF", "HA"}, 4,
+            // 41.0.0 实测是 LD(List,String,Map,X)Z —— MF/HA 全不存在，名字交给 hookmap
+            int ms = hookByArity(sortVm,
+                    HookTable.names("aweme.mate.sort", new String[]{"MF", "HA", "LD"}), 4,
                     new GenericListHook("mate-sort", 0), "mate-sort");
-            Xp.log(TAG + ": mate-sort hook installed");
+            Xp.log(TAG + ": mate-sort hook installed " + ms);
             DexClassMap.recordHook("user_comparable", "用户排序比较器",
-                    "X.07WK", wkName, true, "HA(List,String,Map," + wkName + ")");
+                    "X.07WK", wkName, ms > 0, "LD(List,String,Map," + wkName + ")");
         } catch (Throwable t) {
             DexClassMap.recordHook("user_comparable", "用户排序比较器",
                     "X.07WK", wkName, false, t.getClass().getSimpleName());
@@ -8720,14 +8739,21 @@ public class MainHook {
             for (int depth = 0; depth < 4 && c != null && c != Object.class; depth++, c = c.getSuperclass()) {
                 java.lang.reflect.Field[] fs = c.getDeclaredFields();
                 for (java.lang.reflect.Field f : fs) {
-                    if (f.getType() != String.class) continue;
+                    Class<?> ft = f.getType();
+                    boolean scalar = ft == String.class || ft == long.class || ft == int.class
+                            || ft == Long.class || ft == Integer.class;
+                    if (!scalar) continue;
                     String n = f.getName();
                     if (!"uid".equals(n) && !"uidS".equals(n)
                             && !"userId".equals(n) && !"userIdStr".equals(n)) continue;
                     try {
                         f.setAccessible(true);
                         Object v = f.get(item);
-                        if (v instanceof String && isHiddenUid((String) v)) return (String) v;
+                        // 41.0.0 的 socialnotice.bean.BaseNotice.userId 是 long，
+                        // 以前只认 String 直接跳过 → 互动消息一条都匹配不上
+                        String sv = v instanceof String ? (String) v
+                                : (v == null ? null : String.valueOf(v));
+                        if (sv != null && isHiddenUid(sv)) return sv;
                     } catch (Throwable ignored) {
                     }
                 }
@@ -8778,6 +8804,10 @@ public class MainHook {
         if (v instanceof CharSequence) {
             String s = v.toString();
             // 只认「已经在隐藏名单里的 uid」；昵称即使等于名单里的名称也不命中
+            return isRealUid(s) && uids.contains(s) ? s : null;
+        }
+        if (v instanceof Number) {           // userId 为 long/int 的模型（BaseNotice 等）
+            String s = String.valueOf(v);
             return isRealUid(s) && uids.contains(s) ? s : null;
         }
         if (v instanceof java.util.Map || v.getClass().isArray()) return null;
