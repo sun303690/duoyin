@@ -24,3 +24,4 @@ aweme.mate.record	mate	com.ss.android.ugc.aweme.mate.matelist.list.ui.holder.Mat
 aweme.familiar.record	familiar	com.ss.android.ugc.aweme.friends.viewmodel.RawFamiliarFriendsViewModel	XF|aG|UA|ZA|YD|aE	-1	好友池采集(List)
 aweme.friend.row	relation	com.ss.android.ugc.aweme.friends.friendlist.RawFriendListItemViewHolder	B3|G3|H3|N3	2	好友列表行(User,String)
 aweme.profile.tab	profileTab	com.ss.android.ugc.aweme.profile.panda.PandaLiveDynamic	LJJJLIIL|LJJJJL|LJJJJLI	-1	主页标签(User):List
+aweme.generic.list	generic	com.ss.android.ugc.aweme.common.adapter.BaseAdapter	LJLLILLLL|LJLLJ|LJLLLL|LJLJLJ	1	通用列表适配器（搜索结果等兜底；41.0.0 实测）

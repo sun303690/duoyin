@@ -5319,8 +5319,12 @@ public class MainHook {
             Class<?> base = Xp.findClass(
                     "com.ss.android.ugc.aweme.common.adapter.BaseAdapter", cl);
             // 40.8.0: LJLLI/LJLLLLLL/LJLZ/LJZ；41.3.0: setData/setDataAfterLoadMore/setDataAfterLoadLatest
-            String[] methods = {"setData", "setDataAfterLoadMore", "setDataAfterLoadLatest",
-                    "LJLLI", "LJLLLLLL", "LJLZ", "LJZ"};
+            // 41.0.0 实测: LJLLILLLL/LJLLJ/LJLLLL/LJLJLJ(List) —— 以上全部失效，
+            // 名字统一交给 hookmap 的 aweme.generic.list，换版只改表。
+            String[] methods = HookTable.names("aweme.generic.list",
+                    new String[]{"setData", "setDataAfterLoadMore", "setDataAfterLoadLatest",
+                            "LJLLI", "LJLLLLLL", "LJLZ", "LJZ",
+                            "LJLLILLLL", "LJLLJ", "LJLLLL", "LJLJLJ"});
             int ok = 0;
             for (String m : methods) {
                 try {

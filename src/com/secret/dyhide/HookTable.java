@@ -60,7 +60,8 @@ public final class HookTable {
             "aweme.mate.record\tcom.ss.android.ugc.aweme.mate.matelist.list.ui.holder.MateListItemHolder\tB3|G3|K3\t3\t互关行绑定(item,int,List)",
             "aweme.familiar.record\tcom.ss.android.ugc.aweme.friends.viewmodel.RawFamiliarFriendsViewModel\tXF|aG|UA|ZA|YD|aE\t-1\t好友池采集(List)",
             "aweme.friend.row\tcom.ss.android.ugc.aweme.friends.friendlist.RawFriendListItemViewHolder\tB3|G3|H3|N3\t2\t好友列表行(User,String)",
-            "aweme.profile.tab\tcom.ss.android.ugc.aweme.profile.panda.PandaLiveDynamic\tLJJJLIIL|LJJJJL|LJJJJLI\t-1\t主页标签(User):List"
+            "aweme.profile.tab\tcom.ss.android.ugc.aweme.profile.panda.PandaLiveDynamic\tLJJJLIIL|LJJJJL|LJJJJLI\t-1\t主页标签(User):List",
+            "aweme.generic.list\tcom.ss.android.ugc.aweme.common.adapter.BaseAdapter\tLJLLILLLL|LJLLJ|LJLLLL|LJLJLJ\t1\t通用列表适配器（搜索结果等兜底；41.0.0 实测）"
     };
 
     private static final String[] TABLES = {
