@@ -182,9 +182,9 @@ public final class CompatCheck {
         out.add(new Checkpoint("main", "主界面 Activity",
                 req("MainActivity", "com.ss.android.ugc.aweme.main.MainActivity")));
         out.add(new Checkpoint("session", "消息会话列表",
-                req("LJLILLLLZI|LLD(List,boolean)", "LJLILLLLZI|LLD|LL", 2,
+                reqTable("aweme.session.ld", "LJLILLLLZI|LLD(List,boolean)", "LJLILLLLZI|LLD|LL", 2,
                         "com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.BaseSessionListAdapter"),
-                req("setData|LJ(List)", "setData|LJ|LL", 1,
+                reqTable("aweme.session.ljl", "setData|LJ(List)", "setData|LJ|LL", 1,
                         "com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.BaseSessionListAdapter")));
         out.add(new Checkpoint("sessionItem", "会话项 / 未读状态",
                 req("CommonSessionItemState",
@@ -193,19 +193,21 @@ public final class CompatCheck {
                 req("User", "com.ss.android.ugc.aweme.profile.model.User"),
                 req("IMContact", "com.ss.android.ugc.aweme.im.service.model.IMContact")));
         out.add(new Checkpoint("follow", "关注 / 粉丝列表",
-                req("MF|IA(List,*,boolean)", "MF|IA|NF", 3,
+                reqTable("aweme.relation.following", "MF|IA(List,*,boolean)", "MF|IA|NF", 3,
                         "com.ss.android.ugc.aweme.following.ui.viewmodel.SelfFollowingRelationViewModel",
                         "com.ss.android.ugc.aweme.following.ui.viewmodel.OtherFollowingRelationViewModel"),
-                req("OF|MD(List,*,boolean)", "OF|MD|NF", 3,
+                reqTable("aweme.relation.follower", "OF|MD(List,*,boolean)", "OF|MD|NF", 3,
                         "com.ss.android.ugc.aweme.following.ui.viewmodel.SelfFollowerRelationViewModel",
                         "com.ss.android.ugc.aweme.following.ui.viewmodel.OtherFollowerRelationViewModel")));
         out.add(new Checkpoint("share", "分享面板联系人",
-                req("NF|IA|MD(List)", "NF|IA|MD|LJ", 1, "com.ss.android.ugc.aweme.im.share.IMSharePanelViewModel")));
+                reqTable("aweme.share.vm", "NF|IA|MD(List)", "NF|IA|MD|LJ", 1,
+                        "com.ss.android.ugc.aweme.im.share.IMSharePanelViewModel")));
         out.add(new Checkpoint("banner", "私信横幅拦截",
                 req("LJ|LJLILLLLZI(*,*)", "LJ|LJLILLLLZI|LL", 2,
                         "com.ss.android.ugc.aweme.im.sdk.notification.immessage.ImInnerPushManagerNew")));
         out.add(new Checkpoint("visitor", "主页访客列表",
-                req("LJLILLLLZI|HA(List,Map,boolean)", "LJLILLLLZI|HA|LL", 3,
+                reqTable("aweme.visitor.convert", "LJLLLLLL(List,Map,boolean)",
+                        "LJLILLLLZI|LL|LJLLLLLL", 3,
                         "com.ss.android.ugc.aweme.interaction.profilevisitor.adapter.ProfileVisitorAdapter")));
         out.add(new Checkpoint("interact", "互动消息列表",
                 req("NotificationAdapterV2",
@@ -232,6 +234,22 @@ public final class CompatCheck {
 
     private static Req req(String label, String method, int paramCount, String... classes) {
         return new Req(label, method, paramCount, classes);
+    }
+
+    /**
+     * 与运行时共用 hookmap 规则表：名字和参数个数都从 HookTable 取。
+     * 否则检测器写死的名字会和 tsv 越来越偏 —— 实际 hook 装上了却报「方法缺失」
+     * （主页访客就是活例子：检测查 LJLILLLLZI|HA|LL，运行时用的是 LJLLLLLL|LJZI|LJLJLJ）。
+     */
+    private static Req reqTable(String id, String label, String defaultNames, int defCount,
+            String... classes) {
+        String[] names = HookTable.names(id, defaultNames.split("\\|"));
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < names.length; i++) {
+            if (i > 0) sb.append('|');
+            sb.append(names[i]);
+        }
+        return new Req(label, sb.toString(), HookTable.arity(id, defCount), classes);
     }
 
     // ------------------------------------------------------------------
