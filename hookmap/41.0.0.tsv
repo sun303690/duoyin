@@ -1,0 +1,26 @@
+# dyhide hook 目标表 —— 换抖音版本时只改这个文件，然后重跑 tools/gen_hooktable.py
+# 列: id <TAB> feature <TAB> class <TAB> methods(竖线分隔) <TAB> arity <TAB> 说明
+# arity = -1 表示不按参数个数过滤（原样交给 hookByArity 的默认值）
+#
+# 41.0.0 (410001) 实测：MT 读 smali 交叉确认
+aweme.session.ld	session	com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.BaseSessionListAdapter	LJLILLLLZI|LLD|LL	2	会话列表写入(clear this.B + addAll)
+aweme.session.ljl	session	com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.BaseSessionListAdapter	setData|justSetData|LJLLLLLL|LJLLILLLL|LJZI	1	会话适配器批量设置
+aweme.session.rips	session	com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.RipsSessionListAdapter	setData|justSetData|LJLLILLLL|LJZI|LJLLLLLL	1	RipsSessionListAdapter 覆写 entry
+aweme.share.vm	share	com.ss.android.ugc.aweme.im.share.IMSharePanelViewModel	NF|IA|MD	1	分享面板联系人（clear LiveData 后 addAll）
+aweme.share.vm.list	share	com.ss.android.ugc.aweme.im.share.IMSharePanelViewModel	IF|EA|JD	0	分享面板取列表（返回 List）
+aweme.share.spv2	share	com.ss.android.ugc.aweme.im.sdk.share.panel.viewmodel.SharePanelViewModel	I8|Mz	2	41.0.0 另一条写入路径(List,Z)
+aweme.share.spv1	share	com.ss.android.ugc.aweme.im.sdk.share.panel.viewmodel.SharePanelViewModel	LIZLLL	1	41.0.0 另一条写入路径(List)
+aweme.share.list	share	com.ss.android.ugc.aweme.im.share.sharelist.IMShareContactsListAdapter	LJLLLL|LJLJJI|LLIILZL|LLD|LLF|LLILLL	1	分享面板 RecyclerView 版
+aweme.relation.following	relation	com.ss.android.ugc.aweme.following.ui.viewmodel.SelfFollowingRelationViewModel	MF|HA|LD	3	关注列表(List,FollowingItemList,Z)
+aweme.relation.follower	relation	com.ss.android.ugc.aweme.following.ui.viewmodel.SelfFollowerRelationViewModel	OF|KA|ND	3	粉丝列表(List,X,Z)
+aweme.interact.list	interact	com.ss.android.ugc.aweme.socialnotice.view.adapter.NotificationAdapterV2	LJLJJI|LLF|LLD	1	互动消息：过滤返回值
+aweme.interact.set	interact	com.ss.android.ugc.aweme.socialnotice.view.adapter.NotificationAdapterV2	setData|LJLLILLLL|LJLLLLLL|LLFZ	1	互动消息：过滤入参
+aweme.picker	picker	com.ss.android.ugc.aweme.im.picker.rips.list.content.PickerAdapter	LJLJI|LLD|LL	2	选人面板(List,Map)
+aweme.visitor.convert	visitor	com.ss.android.ugc.aweme.interaction.profilevisitor.adapter.ProfileVisitorAdapter	LJLILLLLZI|LL|LJLLLLLL	3	访客：转换 List
+aweme.visitor.arg	visitor	com.ss.android.ugc.aweme.interaction.profilevisitor.adapter.ProfileVisitorAdapter	LJLIIL|LJZI	3	访客：入参 List
+aweme.visitor.set	visitor	com.ss.android.ugc.aweme.interaction.profilevisitor.adapter.ProfileVisitorAdapter	setData|addData|LJLLI|LJLJLJ	1	访客：最终设置
+aweme.mate.load	mate	com.ss.android.ugc.aweme.mate.matelist.list.MateListDataVM	QF|MA|OD	3	互关页加载(String,List,Continuation)
+aweme.mate.record	mate	com.ss.android.ugc.aweme.mate.matelist.list.ui.holder.MateListItemHolder	B3|G3|K3	3	互关行绑定(item,int,List)
+aweme.familiar.record	familiar	com.ss.android.ugc.aweme.friends.viewmodel.RawFamiliarFriendsViewModel	XF|aG|UA|ZA|YD|aE	-1	好友池采集(List)
+aweme.friend.row	relation	com.ss.android.ugc.aweme.friends.friendlist.RawFriendListItemViewHolder	B3|G3|H3|N3	2	好友列表行(User,String)
+aweme.profile.tab	profileTab	com.ss.android.ugc.aweme.profile.panda.PandaLiveDynamic	LJJJLIIL|LJJJJL|LJJJJLI	-1	主页标签(User):List

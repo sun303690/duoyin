@@ -1,5 +1,7 @@
 package com.secret.dyhide;
 
+import com.secret.dyhide.bridge.*;
+
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ContentValues;
@@ -21,10 +23,6 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
-import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -75,13 +73,15 @@ public final class CompatCheck {
     private static volatile boolean promptShownThisProcess = false;
     private static volatile boolean scanning = false;
     private static volatile AlertDialog dialog;
+    /** dex 扫描硬超时：超过就跳过，绝不允许卡住抖音界面 */
+    private static final long DEX_SCAN_TIMEOUT_MS = 20000L;
     private static java.lang.ref.WeakReference<Activity> LAST_ACT =
             new java.lang.ref.WeakReference<Activity>(null);
 
     private CompatCheck() {}
 
     /** 在 handleLoadPackage 末尾调用：记录版本、挂 MainActivity.onResume 触发检测。 */
-    static void init(final XC_LoadPackage.LoadPackageParam lpp) {
+    static void init(final LoadParam lpp) {
         try {
             CL = lpp.classLoader;
             if (lpp.appInfo != null) {
@@ -94,21 +94,46 @@ public final class CompatCheck {
                 catch (Throwable ignored) { VERSION_CODE = -1; }
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": compat init ver failed " + t);
+            Xp.log(TAG + ": compat init ver failed " + t);
         }
+        if (VERSION_NAME == null || "?".equals(VERSION_NAME)) {
+            try {
+                Object app = MainHook.appContext();
+                if (app != null) {
+                    android.content.pm.PackageInfo pi = ((android.content.Context) app)
+                            .getPackageManager().getPackageInfo("com.ss.android.ugc.aweme", 0);
+                    VERSION_NAME = pi.versionName == null ? "?" : pi.versionName;
+                    if (VERSION_CODE <= 0) VERSION_CODE = pi.versionCode;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        syncHostVer();
+        boolean hooked = false;
         try {
-            Class<?> ma = XposedHelpers.findClass("com.ss.android.ugc.aweme.main.MainActivity", lpp.classLoader);
-            XposedBridge.hookAllMethods(ma, "onResume", new ResumeHook());
-            XposedBridge.log(TAG + ": compat-check onResume hook installed");
+            Class<?> ma = Xp.findClass("com.ss.android.ugc.aweme.main.MainActivity", lpp.classLoader);
+            Xp.hookAllMethods(ma, "onResume", new ResumeHook());
+            Xp.log(TAG + ": compat-check MainActivity.onResume hook installed");
+            hooked = true;
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": compat-check onResume hook failed " + t);
+            Xp.log(TAG + ": compat MainActivity.onResume 未命中 " + t);
+        }
+        // 41.x 起首页未必还是 MainActivity（Compose 单 Activity + 分包），
+        // 一条兜底：直接挂 framework 的 Activity.onResume，任意界面第一次 resume 就触发。
+        if (!hooked) {
+            try {
+                Xp.hookAllMethods(android.app.Activity.class, "onResume", new ResumeHook());
+                Xp.log(TAG + ": compat-check Activity.onResume fallback installed");
+            } catch (Throwable t) {
+                Xp.log(TAG + ": compat Activity.onResume fallback failed " + t);
+            }
         }
     }
 
     /** MainActivity.onResume：首次进入且需要检测时弹提示。 */
-    static final class ResumeHook extends XC_MethodHook {
+    static final class ResumeHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 Object o = param.thisObject;
                 if (o instanceof Activity) onMainResume((Activity) o);
@@ -157,9 +182,9 @@ public final class CompatCheck {
         out.add(new Checkpoint("main", "主界面 Activity",
                 req("MainActivity", "com.ss.android.ugc.aweme.main.MainActivity")));
         out.add(new Checkpoint("session", "消息会话列表",
-                req("LJLILLLLZI(List,boolean) [41.3]", "LJLILLLLZI", 2,
+                req("LJLILLLLZI|LLD(List,boolean)", "LJLILLLLZI|LLD|LL", 2,
                         "com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.BaseSessionListAdapter"),
-                req("setData(List) [41.3]", "setData", 1,
+                req("setData|LJ(List)", "setData|LJ|LL", 1,
                         "com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.BaseSessionListAdapter")));
         out.add(new Checkpoint("sessionItem", "会话项 / 未读状态",
                 req("CommonSessionItemState",
@@ -168,32 +193,32 @@ public final class CompatCheck {
                 req("User", "com.ss.android.ugc.aweme.profile.model.User"),
                 req("IMContact", "com.ss.android.ugc.aweme.im.service.model.IMContact")));
         out.add(new Checkpoint("follow", "关注 / 粉丝列表",
-                req("MF(List,*,boolean) [41.3]", "MF", 3,
+                req("MF|IA(List,*,boolean)", "MF|IA|NF", 3,
                         "com.ss.android.ugc.aweme.following.ui.viewmodel.SelfFollowingRelationViewModel",
                         "com.ss.android.ugc.aweme.following.ui.viewmodel.OtherFollowingRelationViewModel"),
-                req("OF(List,*,boolean) [41.3]", "OF", 3,
+                req("OF|MD(List,*,boolean)", "OF|MD|NF", 3,
                         "com.ss.android.ugc.aweme.following.ui.viewmodel.SelfFollowerRelationViewModel",
                         "com.ss.android.ugc.aweme.following.ui.viewmodel.OtherFollowerRelationViewModel")));
         out.add(new Checkpoint("share", "分享面板联系人",
-                req("NF(List) [41.3]", "NF", 1, "com.ss.android.ugc.aweme.im.share.IMSharePanelViewModel")));
+                req("NF|IA|MD(List)", "NF|IA|MD|LJ", 1, "com.ss.android.ugc.aweme.im.share.IMSharePanelViewModel")));
         out.add(new Checkpoint("banner", "私信横幅拦截",
-                req("LJ(*,*)", "LJ", 2,
+                req("LJ|LJLILLLLZI(*,*)", "LJ|LJLILLLLZI|LL", 2,
                         "com.ss.android.ugc.aweme.im.sdk.notification.immessage.ImInnerPushManagerNew")));
         out.add(new Checkpoint("visitor", "主页访客列表",
-                req("LJLILLLLZI(List,Map,boolean) [41.3]", "LJLILLLLZI", 3,
+                req("LJLILLLLZI|HA(List,Map,boolean)", "LJLILLLLZI|HA|LL", 3,
                         "com.ss.android.ugc.aweme.interaction.profilevisitor.adapter.ProfileVisitorAdapter")));
         out.add(new Checkpoint("interact", "互动消息列表",
                 req("NotificationAdapterV2",
                         "com.ss.android.ugc.aweme.socialnotice.view.adapter.NotificationAdapterV2",
                         "com.ss.android.ugc.aweme.notification.adapter.NotificationAdapterV2")));
         out.add(new Checkpoint("generic", "通用列表适配器",
-                req("setData(List) [41.3]", "setData", 1,
+                req("setData|LJ(List)", "setData|LJ|LL", 1,
                         "com.ss.android.ugc.aweme.common.adapter.BaseAdapter")));
         out.add(new Checkpoint("cleanStorage", "聊天记录清理页",
                 req("CleanStorageAdapter",
                         "com.ss.android.ugc.aweme.im.business.cleanstoragepage.view.CleanStorageAdapter")));
         out.add(new Checkpoint("invite", "一起看邀请面板",
-                req("MateListSimpleSortVM.MF [41.3]", "MF", 4,
+                req("MateListSimpleSortVM.MF|B3", "MF|B3|G3|K3", 4,
                         "com.ss.android.ugc.aweme.mate.matelist.list.simplesort.MateListSimpleSortVM")));
         out.add(new Checkpoint("profileEntry", "个人主页卡片入口",
                 req("PandaCardEntriesServiceV3",
@@ -232,7 +257,7 @@ public final class CompatCheck {
     private static Class<?> load(String name) {
         if (CL == null) return null;
         try {
-            return XposedHelpers.findClass(name, CL);
+            return Xp.findClass(name, CL);
         } catch (Throwable t) {
             return null;
         }
@@ -266,8 +291,14 @@ public final class CompatCheck {
             return "类缺失: " + tried;
         }
         if (r.method != null) {
-            Method m = findMethod(hit, r.method, r.paramCount);
-            if (m == null) {
+            // 方法名支持 "A|B|C" 候选，命中任意一个即通过——不能再把某一个版本的
+            // 方法名写死，否则换个宿主版本整片误报
+            boolean found = false;
+            for (String cand : r.method.split("\\|")) {
+                if (cand.length() == 0) continue;
+                if (findMethod(hit, cand, r.paramCount) != null) { found = true; break; }
+            }
+            if (!found) {
                 return "方法缺失: " + hit.getName() + "#" + r.method
                         + (r.paramCount >= 0 ? "(" + r.paramCount + "参)" : "");
             }
@@ -309,8 +340,27 @@ public final class CompatCheck {
                 main(new ProgressUpdate(bar, counter, done, checks.size()));
                 try { Thread.sleep(40); } catch (Throwable ignored) {}
             }
-            // dex 特征扫描：解析宿主 dex，按稳定特征重新定位混淆类/方法
-            runDexFeatureScan();
+            // dex 特征扫描必须带看门狗：41.0.0 有 57 个 dex / 56 万类，全量扫描可能跑几分钟
+            main(new ProgressUpdate(bar, counter, checks.size(), checks.size()));
+            final Thread scan = new Thread(new Runnable() {
+                @Override public void run() {
+                    try { runDexFeatureScan(); } catch (Throwable ignored) {}
+                }
+            }, "dyhide-dex-scan");
+            scan.setDaemon(true);
+            long t0 = System.currentTimeMillis();
+            try { scan.start(); } catch (Throwable ignored) {}
+            try { scan.join(DEX_SCAN_TIMEOUT_MS); } catch (Throwable ignored) {}
+            if (scan.isAlive()) {
+                // 不判失败：线程是 daemon，继续在后台把 57 个 dex 扫完并写 dexmap，
+                // 只是这次报告里还没结果。判成「失败」会让人以为扫描废了。
+                dexScanError = null;
+                dexMapDiff = "dex 扫描仍在后台进行（41.x 有 57 个 dex），"
+                        + "完成后自动写入 dexmap，下次进入抖音生效";
+                Xp.log(TAG + ": dex scan still running in background, report deferred");
+            }
+            Xp.log(TAG + ": compat check finished in "
+                    + (System.currentTimeMillis() - t0) + "ms");
             commitStamp();
             main(onDone);
         }
@@ -336,14 +386,14 @@ public final class CompatCheck {
                 return;
             }
             dexHits = DexFeatureScanner.scan(dexes, DexFeatureScanner.defaultFeatures());
-            XposedBridge.log(TAG + ": dex feature scan done, hits=" + dexHits.size());
+            Xp.log(TAG + ": dex feature scan done, hits=" + dexHits.size());
             // v17：落盘映射 + 记录与旧映射的 diff（下次启动 hook 用新类名）
             DexClassMap.load();
             dexMapDiff = DexClassMap.saveHits(dexHits, ver);
         } catch (Throwable t) {
             dexScanError = t.getClass().getSimpleName() + ": " + t.getMessage();
             DexClassMap.recordScanError(ver, dexScanError);
-            XposedBridge.log(TAG + ": dex feature scan failed " + t);
+            Xp.log(TAG + ": dex feature scan failed " + t);
         }
     }
 
@@ -355,7 +405,13 @@ public final class CompatCheck {
         @Override public void run() {
             try {
                 if (bar != null) bar.setProgress(done);
-                if (counter != null) counter.setText("正在检测 " + done + "/" + total);
+                if (counter != null) {
+                    if (done >= total) {
+                        counter.setText("检测完成，正在扫描宿主 dex 特征…（后台继续，不阻塞）");
+                    } else {
+                        counter.setText("正在检测 " + done + "/" + total);
+                    }
+                }
             } catch (Throwable ignored) {}
         }
     }
@@ -365,41 +421,28 @@ public final class CompatCheck {
     // ------------------------------------------------------------------
 
     private static String currentStamp() {
-        return VERSION_NAME + "/" + VERSION_CODE + "/" + SCHEMA;
+        // 带上模块自身的构建号：换了新包就要重扫一次，光升抖音才重扫是不够的
+        return VERSION_NAME + "/" + VERSION_CODE + "/" + BuildInfo.BUILD + "/" + SCHEMA;
     }
 
     private static boolean isStale() {
         try {
-            File f = new File(STAMP_FILE);
-            if (!f.isFile()) return true;
-            BufferedReader r = new BufferedReader(new InputStreamReader(
-                    new java.io.FileInputStream(f), "UTF-8"));
-            String line = r.readLine();
-            r.close();
-            return line == null || !line.trim().equals(currentStamp());
+            String txt = LogStore.read("compat_stamp.txt");
+            if (txt == null || txt.length() == 0 || txt.startsWith("(无记录)")) return true;
+            int nl = txt.indexOf('\n');
+            String line = nl < 0 ? txt : txt.substring(0, nl);
+            return !line.trim().equals(currentStamp());
         } catch (Throwable t) {
             return true;
         }
     }
 
     private static void commitStamp() {
-        FileOutputStream out = null;
         try {
-            File dir = new File(DATA_DIR);
-            if (!dir.exists()) dir.mkdirs();
-            File tmp = new File(DATA_DIR, "compat_stamp.tmp");
-            out = new FileOutputStream(tmp);
-            out.write((currentStamp() + "\n").getBytes("UTF-8"));
-            out.close();
-            out = null;
-            File dst = new File(STAMP_FILE);
-            if (dst.exists()) dst.delete();
-            tmp.renameTo(dst);
-            XposedBridge.log(TAG + ": compat stamp committed " + currentStamp());
+            LogStore.write("compat_stamp.txt", currentStamp() + "\n");
+            Xp.log(TAG + ": compat stamp committed " + currentStamp());
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": compat stamp commit failed " + t);
-        } finally {
-            if (out != null) try { out.close(); } catch (Throwable ignored) {}
+            Xp.log(TAG + ": compat stamp commit failed " + t);
         }
     }
 
@@ -419,10 +462,24 @@ public final class CompatCheck {
             }
         } catch (Throwable ignored) {
         }
+        syncHostVer();
+        Xp.log(TAG + ": compat onResume ver=" + VERSION_NAME + "(" + VERSION_CODE + ")"
+                + " stale=" + isStale() + " shown=" + promptShownThisProcess);
         if (promptShownThisProcess || scanning || dialog != null && dialog.isShowing()) return;
         if (!isStale()) return;
         promptShownThisProcess = true;
         main(new PromptTask(activity));
+    }
+
+    /** 版本名拿到（或从 "?" 补全）后同步给 DexClassMap，并给它一次重新加载的机会。 */
+    private static void syncHostVer() {
+        try {
+            if (VERSION_NAME != null && !"?".equals(VERSION_NAME) && VERSION_CODE > 0) {
+                DexClassMap.setHostVer(VERSION_NAME + "(" + VERSION_CODE + ")");
+                DexClassMap.load();
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private static Handler mainHandler() {
@@ -499,7 +556,13 @@ public final class CompatCheck {
             AlertDialog.Builder b = new AlertDialog.Builder(ctx);
             b.setView(content);
             dialog = b.create();
-            dialog.setCancelable(false);
+            dialog.setCancelable(true);
+            dialog.setCanceledOnTouchOutside(false);
+            dialog.setOnCancelListener(new android.content.DialogInterface.OnCancelListener() {
+                @Override public void onCancel(android.content.DialogInterface d) {
+                    scanning = false;
+                }
+            });
             dialog.show();
             // 与 #dy 面板一致的樱粉紫圆角窗口
             try {
@@ -513,7 +576,7 @@ public final class CompatCheck {
             } catch (Throwable ignored) {
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": compat dialog show failed " + t);
+            Xp.log(TAG + ": compat dialog show failed " + t);
         }
     }
 
@@ -822,6 +885,11 @@ public final class CompatCheck {
         }
     }
 
+    /** 面板/设置页随时可调：把全部诊断信息导出到 Download，返回一句可展示的结果 */
+    public static String exportNow(Context ctx) {
+        return exportLog(ctx, null);
+    }
+
     static final class ExportTask implements Runnable {
         final List<Checkpoint> checks; final Activity ctx;
         ExportTask(List<Checkpoint> checks, Activity ctx) { this.checks = checks; this.ctx = ctx; }
@@ -852,13 +920,19 @@ public final class CompatCheck {
         sb.append("========================================\n");
         sb.append("抖音版本: ").append(VERSION_NAME).append(" (").append(VERSION_CODE).append(")\n");
         sb.append("模块 schema: ").append(SCHEMA).append("\n");
+        sb.append("日志目录: ").append(DyPaths.displayDir()).append("\n");
+        sb.append("落点: ").append(DyPaths.locationNote()).append("\n");
         sb.append("检测时间: ").append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
                 .format(new Date())).append("\n");
         int failed = 0;
-        for (Checkpoint cp : checks) if (!cp.ok) failed++;
-        sb.append("结果: ").append(failed == 0 ? "通过" : ("失败 " + failed + "/" + checks.size())).append("\n");
+        if (checks != null) {
+            for (Checkpoint cp : checks) if (!cp.ok) failed++;
+            sb.append("结果: ").append(failed == 0 ? "通过" : ("失败 " + failed + "/" + checks.size())).append("\n");
+        } else {
+            sb.append("结果: 手动导出（未运行检测）\n");
+        }
         sb.append("========================================\n\n");
-        for (Checkpoint cp : checks) {
+        if (checks != null) for (Checkpoint cp : checks) {
             sb.append("[").append(cp.ok ? "OK" : "FAIL").append("] ").append(cp.key)
                     .append(" - ").append(cp.label).append("\n");
             if (cp.detail.length() > 0) sb.append(cp.detail).append("\n");
@@ -910,7 +984,7 @@ public final class CompatCheck {
                     }
                 }
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": compat export MediaStore failed " + t);
+                Xp.log(TAG + ": compat export MediaStore failed " + t);
             }
         }
         try {
@@ -922,7 +996,7 @@ public final class CompatCheck {
             out.close();
             return "已导出到 " + f.getAbsolutePath();
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": compat export direct failed " + t);
+            Xp.log(TAG + ": compat export direct failed " + t);
             return "导出失败: " + t.getClass().getSimpleName();
         }
     }
@@ -951,7 +1025,7 @@ public final class CompatCheck {
                 }
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": compat restart schedule failed " + t);
+            Xp.log(TAG + ": compat restart schedule failed " + t);
         }
         try { android.os.Process.killProcess(android.os.Process.myPid()); }
         catch (Throwable t) { System.exit(0); }
@@ -966,7 +1040,7 @@ public final class CompatCheck {
             Activity a = LAST_ACT.get();
             if (a != null && !a.isDestroyed()) main(new PromptTask(a));
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": compat rerun failed " + t);
+            Xp.log(TAG + ": compat rerun failed " + t);
         }
     }
 }

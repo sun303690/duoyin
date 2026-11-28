@@ -1,5 +1,7 @@
 package com.secret.dyhide;
 
+import com.secret.dyhide.bridge.*;
+
 import android.app.Application;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -9,11 +11,6 @@ import android.os.Bundle;
 import android.database.Cursor;
 import android.net.Uri;
 
-import de.robv.android.xposed.IXposedHookLoadPackage;
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
-import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -39,9 +36,9 @@ import java.util.Set;
  *   - common.adapter.BaseAdapter.LJLLI/LJLLLLLL/LJLZ/LJZ(List)  通用列表（搜索结果等）
  * 元素白名单：User / IMContact / CommonSessionItemState；X.0ozi 包装自动解包 LIZLLL。
  */
-public class MainHook implements IXposedHookLoadPackage {
+public class MainHook {
     private static final String TAG = "XProHideContacts";
-    private static final String TARGET_PKG = "com.ss.android.ugc.aweme";
+    static final String TARGET_PKG = "com.ss.android.ugc.aweme";
     private static final String MY_PKG = "com.secret.dyhide";
     private static final String ACTION_UPDATE = "com.secret.dyhide.UPDATE";
     private static final String ACTION_REQ_FRIENDS = "com.secret.dyhide.REQ_FRIENDS";
@@ -192,6 +189,8 @@ public class MainHook implements IXposedHookLoadPackage {
     private static volatile boolean notifyMaskEnabled = true;
     private static volatile boolean installed = false;
     private static volatile boolean transportInited = false;
+    /** hooklog 是否已在 Context 就绪后重写过（只做一次） */
+    private static volatile boolean hookLogReflushed = false;
 
     /** mutate 过滤前备份的原始 List 内容（按 List 引用身份），开关关闭时据此恢复。 */
     private static final java.util.Map<List, java.util.List> MUTATED_BACKUP =
@@ -217,21 +216,39 @@ public class MainHook implements IXposedHookLoadPackage {
     /** 已记录过的适配器类（setAdapter 去重） */
     private static final Set<String> ADAPTER_SEEN = new HashSet<>();
 
-    @Override
-    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpp) {
+    public static void handleLoadPackage(LoadParam lpp) {
         if (!TARGET_PKG.equals(lpp.packageName)) return;
         if (installed) return;
         installed = true;
 
+        // 先把宿主版本拿到，按版本选表——必须在任何 install 之前
+        HOST_CL = lpp.classLoader;
+        HOST_VER = hostVersion(lpp);
+        try { DexClassMap.setHostVer(HOST_VER); }
+        catch (Throwable t) { Xp.log(TAG + ": dexmap setHostVer failed " + t); }
+        try {
+            String t = HookTable.select(HOST_VER);
+            Xp.log(TAG + ": hook table " + t + " for host " + HOST_VER);
+        } catch (Throwable t) {
+            Xp.log(TAG + ": hook table select failed " + t);
+        }
+
         // v17 阶段二：先读 dex 扫描落盘的类名映射（供下面各 hook 点动态取用）
+        // 先把「面板入口 + 诊断 + 适配入口」装上：后面任何一个 hook 点炸掉都不影响它们
+        try { installContextHook(lpp.classLoader); } catch (Throwable t) { fail("installContextHook", t); }
+        try { com.secret.dyhide.ai.ImAutoReply.install(lpp.classLoader, APP_CTX); } catch (Throwable t) { fail("installImAutoReply", t); }
+        try { com.secret.dyhide.ai.AutoComment.install(lpp.classLoader, APP_CTX); } catch (Throwable t) { fail("installAutoComment", t); }
+        try { installDmTrigger(lpp.classLoader); } catch (Throwable t) { fail("installDmTrigger", t); }
+        try { CompatCheck.init(lpp); } catch (Throwable t) { fail("CompatCheck.init", t); }
+
         try { DexClassMap.load(); }
-        catch (Throwable t) { XposedBridge.log(TAG + ": dexmap load failed " + t); }
+        catch (Throwable t) { Xp.log(TAG + ": dexmap load failed " + t); }
         loadPersistedConfig();
         loadPersistedFriends();
-        installSessionHook(lpp.classLoader);
-        installGenericHooks(lpp.classLoader);
-        installVisitorHook(lpp.classLoader);
-        installInteractNoticeHook(lpp.classLoader);   // v7.2 需求1：互动消息按 uid 隐藏
+        try { installSessionHook(lpp.classLoader); } catch (Throwable t) { fail("installSessionHook", t); }
+        try { installGenericHooks(lpp.classLoader); } catch (Throwable t) { fail("installGenericHooks", t); }
+        try { installVisitorHook(lpp.classLoader); } catch (Throwable t) { fail("installVisitorHook", t); }
+        try { installInteractNoticeHook(lpp.classLoader); } catch (Throwable t) { fail("installInteractNoticeHook", t); }    // v7.2 需求1：互动消息按 uid 隐藏
         // ===== v8.1 说明：观看历史/经常访问/访问记录（Lynx 页面）无法在客户端隐藏数据 =====
         // 实测结论：该页是 AnnieX+Lynx（Canvas 渲染，无 View 节点），网络数据在 native 层，
         // Java 层无任何数据入口（fetch/setHttpBody/getHttpBody/invoke 全未调用）。
@@ -239,31 +256,36 @@ public class MainHook implements IXposedHookLoadPackage {
         // installLynxHistoryFilter(lpp.classLoader);   // 诊断代码保留，不启用
         // installVisitReportSpy(lpp.classLoader);    // 无效：访问记录不走埋点
         // installUrlSpy(lpp.classLoader);            // v8.2 抓包结论：无独立访问上报接口（服务端记录）
-        installSidebarEntryHide(lpp.classLoader);
-        installProfileEntryHide(lpp.classLoader);
-        installProfileTabHide(lpp.classLoader);   // 个人主页标签逐个隐藏（作品/日常/收藏/喜欢/去过）
-        installMessageTitleGesture(lpp.classLoader);
-        installCleanStorageFilter(lpp.classLoader);   // v8.9 聊天记录空间管理页按昵称隐藏行     // v8.3 隐藏「我」页侧边菜单的「观看历史」入口
+        try { installSidebarEntryHide(lpp.classLoader); } catch (Throwable t) { fail("installSidebarEntryHide", t); }
+        try { installProfileEntryHide(lpp.classLoader); } catch (Throwable t) { fail("installProfileEntryHide", t); }
+        try { installProfileTabHide(lpp.classLoader); } catch (Throwable t) { fail("installProfileTabHide", t); }    // 个人主页标签逐个隐藏（作品/日常/收藏/喜欢/去过）
+        try { installMessageTitleGesture(lpp.classLoader); } catch (Throwable t) { fail("installMessageTitleGesture", t); }
+        try { installCleanStorageFilter(lpp.classLoader); } catch (Throwable t) { fail("installCleanStorageFilter", t); }    // v8.9 聊天记录空间管理页按昵称隐藏行     // v8.3 隐藏「我」页侧边菜单的「观看历史」入口
         // installLynxCbDiag(lpp.classLoader);          // JSB 回调诊断，不启用
         // installLynxHttpBodyFilter(lpp.classLoader);  // httbody 过滤（未命中），不启用
-        installLynxHttpBodyFilter(lpp.classLoader);   // v8.1 观看历史/经常访问/访问记录（Lynx 响应过滤）
-        installStartActivityGuard(lpp.classLoader);
-        installActivityEnterGuard(lpp.classLoader);   // v7.2 需求3：onCreate/onNewIntent 兜底拦截（SmartRouter 路由不走 startActivity）
-        installAdapterSpy(lpp.classLoader);   // 诊断互动消息页真实 adapter 类名
-        installDmTrigger(lpp.classLoader);
-        installNotifyMaskHooks(lpp.classLoader);   // v10：横幅屏蔽 + 系统通知栏改写
-        installContextHook(lpp.classLoader);
+        try { installLynxHttpBodyFilter(lpp.classLoader); } catch (Throwable t) { fail("installLynxHttpBodyFilter", t); }    // v8.1 观看历史/经常访问/访问记录（Lynx 响应过滤）
+        try { installStartActivityGuard(lpp.classLoader); } catch (Throwable t) { fail("installStartActivityGuard", t); }
+        try { installActivityEnterGuard(lpp.classLoader); } catch (Throwable t) { fail("installActivityEnterGuard", t); }    // v7.2 需求3：onCreate/onNewIntent 兜底拦截（SmartRouter 路由不走 startActivity）
+        try { installAdapterSpy(lpp.classLoader); } catch (Throwable t) { fail("installAdapterSpy", t); }    // 诊断互动消息页真实 adapter 类名
+        try { installNotifyMaskHooks(lpp.classLoader); } catch (Throwable t) { fail("installNotifyMaskHooks", t); }    // v10：横幅屏蔽 + 系统通知栏改写
         // v17 阶段二：把本轮所有 hook 安装结果落盘（供检测弹窗/日志导出诊断）
-        try { DexClassMap.flushHooks(hostVersion(lpp)); }
-        catch (Throwable t) { XposedBridge.log(TAG + ": hook log flush failed " + t); }
+        HOST_VER = hostVersion(lpp);
+        try { DexClassMap.flushHooks(HOST_VER); }
+        catch (Throwable t) { Xp.log(TAG + ": hook log flush failed " + t); }
 
-        // v11：首次激活 / 版本变化后的适配检测（对齐 xfhide 的解析流程）
-        try { CompatCheck.init(lpp); }
-        catch (Throwable t) { XposedBridge.log(TAG + ": compat init failed " + t); }
+    }
+
+    /** 单个 hook 点失败只记一笔，绝不让它中断整轮安装。 */
+    private static void fail(String step, Throwable t) {
+        try {
+            Xp.log(TAG + ": install " + step + " FAILED: "
+                    + android.util.Log.getStackTraceString(t));
+        } catch (Throwable ignored) {
+        }
     }
 
     /** 取宿主版本字符串，供适配日志标注（运行时反射，兼容 API stub 无 versionName 字段）。 */
-    private static String hostVersion(XC_LoadPackage.LoadPackageParam lpp) {
+    private static String hostVersion(LoadParam lpp) {
         try {
             if (lpp.appInfo != null) {
                 Object vn = readFieldCompat(lpp.appInfo, "versionName");
@@ -304,9 +326,9 @@ public class MainHook implements IXposedHookLoadPackage {
             in.setPackage(TARGET_PKG);
             in.addFlags(0x01000000 /* FLAG_RECEIVER_INCLUDE_BACKGROUND */);
             c.sendBroadcast(in);
-            XposedBridge.log(TAG + ": recheck broadcast sent");
+            Xp.log(TAG + ": recheck broadcast sent");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": recheck broadcast failed " + t);
+            Xp.log(TAG + ": recheck broadcast failed " + t);
         }
     }
 
@@ -314,47 +336,157 @@ public class MainHook implements IXposedHookLoadPackage {
     private static void installDmTrigger(ClassLoader cl) {
         // EditText 构造时即挂 TextWatcher（覆盖重写 onAttachedToWindow 的输入框）
         try {
-            Class<?> etCls = XposedHelpers.findClass("android.widget.EditText", cl);
-            XposedBridge.hookAllConstructors(etCls, new EditTextCtorHook());
-            XposedBridge.log(TAG + " edittext ctor hook installed");
+            Class<?> etCls = Xp.findClass("android.widget.EditText", cl);
+            Xp.hookAllConstructors(etCls, new EditTextCtorHook());
+            Xp.log(TAG + " edittext ctor hook installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + " edittext ctor hook failed: " + t);
+            Xp.log(TAG + " edittext ctor hook failed: " + t);
         }
         try {
-            Class<?> view = XposedHelpers.findClass("android.view.View", cl);
-            XposedHelpers.findAndHookMethod(view, "onAttachedToWindow", new XC_MethodHook() {
+            Class<?> view = Xp.findClass("android.view.View", cl);
+            Xp.findAndHookMethod(view, "onAttachedToWindow", new Hook() {
                 @Override
-                protected void afterHookedMethod(MethodHookParam param) {
+                protected void afterHookedMethod(Param param) {
                     try {
                         Object o = param.thisObject;
                         if (!(o instanceof android.widget.EditText)) return;
-                        android.widget.EditText et = (android.widget.EditText) o;
-                        synchronized (WATCHED) {
-                            if (WATCHED.containsKey(et)) return;
-                            WATCHED.put(et, Boolean.TRUE);
-                        }
-                        et.addTextChangedListener(new DmWatcher(et));
-                        XposedBridge.log(TAG + " watcher attached: " + et.getClass().getName());
+                        attachWatcher((android.widget.EditText) o);
                     } catch (Throwable ignored) {
                     }
                 }
             });
-            XposedBridge.log(TAG + ": #dy trigger installed");
+            Xp.log(TAG + ": #dy trigger installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": #dy trigger failed: " + t);
+            Xp.log(TAG + ": #dy trigger failed: " + t);
+        }
+        installEditTextSweeper(cl);
+        installHotkey(cl);
+    }
+
+    /** 音量+ 连按三次打开面板：完全不依赖输入框，聊天页 / 任何页面都能用。 */
+    private static volatile long LAST_VOL;
+    private static volatile int VOL_COUNT;
+
+    private static void installHotkey(ClassLoader cl) {
+        try {
+            Xp.hookAllMethods(Xp.findClass("android.app.Activity", cl),
+                    "dispatchKeyEvent", new Hook() {
+                        @Override
+                        protected void afterHookedMethod(Param param) {
+                            try {
+                                Object o = param.args[0];
+                                if (!(o instanceof android.view.KeyEvent)) return;
+                                android.view.KeyEvent k = (android.view.KeyEvent) o;
+                                if (k.getAction() != android.view.KeyEvent.ACTION_DOWN) return;
+                                if (k.getKeyCode() != android.view.KeyEvent.KEYCODE_VOLUME_UP) return;
+                                long now = android.os.SystemClock.uptimeMillis();
+                                if (now - LAST_VOL < 1500) {
+                                    VOL_COUNT++;
+                                } else {
+                                    VOL_COUNT = 1;
+                                }
+                                LAST_VOL = now;
+                                if (VOL_COUNT < 3) return;
+                                VOL_COUNT = 0;
+                                android.app.Activity a = (android.app.Activity) param.thisObject;
+                                if (a == null || a.isFinishing()) return;
+                                Xp.log(TAG + ": opening panel from volume x3");
+                                try {
+                                    android.widget.Toast.makeText(a, "dyhide",
+                                            android.widget.Toast.LENGTH_SHORT).show();
+                                } catch (Throwable ignored) {
+                                }
+                                InAppPanel.show(a);
+                            } catch (Throwable t) {
+                                Xp.log(TAG + ": hotkey error " + t);
+                            }
+                        }
+                    });
+            Xp.log(TAG + ": volume x3 hotkey installed");
+        } catch (Throwable t) {
+            Xp.log(TAG + ": hotkey failed: " + t);
         }
     }
 
-    private static class EditTextCtorHook extends XC_MethodHook {
+    /**
+     * 聊天页等「进程启动时就把输入框建好」的场景：构造 / onAttachedToWindow 两个钩子都赶不上，
+     * TextWatcher 永远挂不上去 → 打 #dy 没反应。这里按窗口补挂：
+     * ViewRootImpl.setView 覆盖所有顶层窗口（含 PopupWindow / Dialog），Activity.onResume 兜底。
+     */
+    private static void installEditTextSweeper(ClassLoader cl) {
+        try {
+            int n = Xp.hookAllMethods(Xp.findClass("android.view.ViewRootImpl", cl),
+                    "setView", new Hook() {
+                        @Override
+                        protected void afterHookedMethod(Param param) {
+                            try {
+                                Object[] a = param.args;
+                                if (a == null) return;
+                                for (Object o : a) {
+                                    if (o instanceof android.view.View) {
+                                        walkAttach((android.view.View) o, 0);
+                                        return;
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            Xp.log(TAG + ": edittext sweeper(setView) hooks=" + n);
+        } catch (Throwable t) {
+            Xp.log(TAG + ": edittext sweeper failed: " + t);
+        }
+        try {
+            Xp.hookAllMethods(Xp.findClass("android.app.Activity", cl), "onResume",
+                    new Hook() {
+                        @Override
+                        protected void afterHookedMethod(Param param) {
+                            try {
+                                android.app.Activity a = (android.app.Activity) param.thisObject;
+                                android.view.Window w = a.getWindow();
+                                android.view.View r = w == null ? null : w.peekDecorView();
+                                if (r != null) {
+                                    walkAttach(r, 0);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            Xp.log(TAG + ": activity sweep failed: " + t);
+        }
+    }
+
+    private static void walkAttach(android.view.View v, int depth) {        if (v == null || depth > 40) return;
+        try {
+            if (v instanceof android.widget.EditText) attachWatcher((android.widget.EditText) v);
+            if (v instanceof android.view.ViewGroup) {
+                android.view.ViewGroup g = (android.view.ViewGroup) v;
+                int n = g.getChildCount();
+                for (int i = 0; i < n; i++) walkAttach(g.getChildAt(i), depth + 1);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void attachWatcher(android.widget.EditText et) {
+        try {
+            if (et == null) return;
+            synchronized (WATCHED) {
+                if (WATCHED.containsKey(et)) return;
+                WATCHED.put(et, Boolean.TRUE);
+            }
+            et.addTextChangedListener(new DmWatcher(et));
+            Xp.log(TAG + " watcher attached (sweep): " + et.getClass().getName());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static class EditTextCtorHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
-                android.widget.EditText et = (android.widget.EditText) param.thisObject;
-                synchronized (WATCHED) {
-                    if (WATCHED.containsKey(et)) return;
-                    WATCHED.put(et, Boolean.TRUE);
-                }
-                et.addTextChangedListener(new DmWatcher(et));
+                attachWatcher((android.widget.EditText) param.thisObject);
             } catch (Throwable ignored) {
             }
         }
@@ -387,19 +519,30 @@ public class MainHook implements IXposedHookLoadPackage {
                 // 中文输入法下 '#' 常被输入成全角 `＃`(U+FF03)，统一成半角再比较
                 t = t.replace('\uFF03', '#').replace('\uFF04', '$');
                 if (t.startsWith("#")) {
-                    XposedBridge.log(TAG + " typed: '" + t + "' cls=" + et.getClass().getName());
+                    Xp.log(TAG + " typed: '" + t + "' cls=" + et.getClass().getName());
                 }
-                if (!"#dy".equalsIgnoreCase(t)) return;
-                et.setText("");
-                XposedBridge.log(TAG + ": opening panel from #dy");
+                // 聊天页里可能已有草稿文字，允许以 #dy 结尾；只删掉尾部 #dy，别把草稿清掉
+                String low = t.toLowerCase();
+                boolean hit = low.equals("#dy") || low.endsWith("#dy");
+                if (!hit) return;
+                try {
+                    String raw = s.toString();
+                    int cutLen = 3;
+                    String keepRaw = raw.length() > cutLen
+                            ? raw.substring(0, raw.length() - cutLen) : "";
+                    et.setText(keepRaw);
+                } catch (Throwable ignored) {
+                    et.setText("");
+                }
+                Xp.log(TAG + ": opening panel from #dy");
                 try {
                     InAppPanel.show(et.getContext());
                 } catch (Throwable panelError) {
-                    XposedBridge.log(TAG + ": panel open FAILED: "
+                    Xp.log(TAG + ": panel open FAILED: "
                             + android.util.Log.getStackTraceString(panelError));
                 }
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": typed hook error: "
+                Xp.log(TAG + ": typed hook error: "
                         + android.util.Log.getStackTraceString(t));
             }
         }
@@ -408,14 +551,14 @@ public class MainHook implements IXposedHookLoadPackage {
     /** 诊断：监听 LayoutInflater.inflate，输出 live/share 相关上下文的布局加载记录。 */
     private static void installInflateSpy(ClassLoader cl) {
         try {
-            Class<?> inf = XposedHelpers.findClass("android.view.LayoutInflater", cl);
-            Class<?> vg = XposedHelpers.findClass("android.view.ViewGroup", cl);
-            XposedHelpers.findAndHookMethod(inf, "inflate",
-                    int.class, vg, boolean.class, new XC_MethodHook() {
+            Class<?> inf = Xp.findClass("android.view.LayoutInflater", cl);
+            Class<?> vg = Xp.findClass("android.view.ViewGroup", cl);
+            Xp.findAndHookMethod(inf, "inflate",
+                    int.class, vg, boolean.class, new Hook() {
                         @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
+                        protected void afterHookedMethod(Param param) {
                             try {
-                                Object ctx = XposedHelpers.getObjectField(param.thisObject, "mContext");
+                                Object ctx = Xp.getObjectField(param.thisObject, "mContext");
                                 if (ctx == null) return;
                                 String cn = ctx.getClass().getName().toLowerCase();
                                 if (!cn.contains("live") && !cn.contains("share")
@@ -445,36 +588,36 @@ public class MainHook implements IXposedHookLoadPackage {
                                     sb.append(' ').append(cn2).append('#').append(e.getMethodName());
                                     if (++shown >= 5) break;
                                 }
-                                XposedBridge.log(TAG + ": " + sb);
+                                Xp.log(TAG + ": " + sb);
                             } catch (Throwable ignored) {
                             }
                         }
                     });
-            XposedBridge.log(TAG + ": inflate spy installed");
+            Xp.log(TAG + ": inflate spy installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": inflate spy failed: " + t);
+            Xp.log(TAG + ": inflate spy failed: " + t);
         }
     }
     /** 诊断：监听 Dialog.show，输出弹窗类名（用于定位自定义分享面板）。 */
     private static void installDialogSpy(ClassLoader cl) {
         try {
-            Class<?> dlg = XposedHelpers.findClass("android.app.Dialog", cl);
-            XposedHelpers.findAndHookMethod(dlg, "show", new XC_MethodHook() {
+            Class<?> dlg = Xp.findClass("android.app.Dialog", cl);
+            Xp.findAndHookMethod(dlg, "show", new Hook() {
                 @Override
-                protected void afterHookedMethod(MethodHookParam param) {
+                protected void afterHookedMethod(Param param) {
                     try {
                         String cn = param.thisObject.getClass().getName();
                         synchronized (ADAPTER_SEEN) {
                             if (!ADAPTER_SEEN.add("dlg:" + cn)) return;
                         }
-                        XposedBridge.log(TAG + ": dialog " + cn);
+                        Xp.log(TAG + ": dialog " + cn);
                     } catch (Throwable ignored) {
                     }
                 }
             });
-            XposedBridge.log(TAG + ": dialog spy installed");
+            Xp.log(TAG + ": dialog spy installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": dialog spy failed: " + t);
+            Xp.log(TAG + ": dialog spy failed: " + t);
         }
     }
     /**
@@ -484,8 +627,8 @@ public class MainHook implements IXposedHookLoadPackage {
     private static void installLynxCbDiag(ClassLoader cl) {
         try {
             Class<?> cb = cl.loadClass("com.lynx.jsbridge.CallbackImpl");
-            XposedBridge.hookAllMethods(cb, "invokeCallback", new LynxCbFilterHook());
-            XposedBridge.hookAllMethods(cb, "invoke", new LynxCbFilterHook());
+            Xp.hookAllMethods(cb, "invokeCallback", new LynxCbFilterHook());
+            Xp.hookAllMethods(cb, "invoke", new LynxCbFilterHook());
             // 诊断：JavaOnlyMap / JavaOnlyArray 内部字段名
             String[] bridges = {"com.lynx.react.bridge.JavaOnlyMap",
                     "com.lynx.react.bridge.JavaOnlyArray"};
@@ -493,13 +636,13 @@ public class MainHook implements IXposedHookLoadPackage {
                 try {
                     Class<?> bc = cl.loadClass(bn);
                     for (java.lang.reflect.Field fd : bc.getDeclaredFields()) {
-                        XposedBridge.log(TAG + ": lynx-bridge-field " + bc.getSimpleName()
+                        Xp.log(TAG + ": lynx-bridge-field " + bc.getSimpleName()
                                 + "." + fd.getName() + " : " + fd.getType().getSimpleName());
                     }
                 } catch (Throwable ignored) {
                 }
             }
-            XposedBridge.log(TAG + ": lynx-cb filter hook ok");
+            Xp.log(TAG + ": lynx-cb filter hook ok");
             // 万能入口诊断：LynxMethodWrapper（所有 JSB 方法调用必经）
             String[] mws = {"com.lynx.jsbridge.LynxMethodWrapper",
                     "com.lynx.jsbridge.LynxModuleWrapper"};
@@ -509,26 +652,26 @@ public class MainHook implements IXposedHookLoadPackage {
                     for (java.lang.reflect.Method mm : mw.getDeclaredMethods()) {
                         StringBuilder msb = new StringBuilder();
                         for (Class<?> pt : mm.getParameterTypes()) msb.append(pt.getSimpleName()).append(',');
-                        XposedBridge.log(TAG + ": lynx-mw-m " + mw.getSimpleName()
+                        Xp.log(TAG + ": lynx-mw-m " + mw.getSimpleName()
                                 + "#" + mm.getName() + "(" + msb + ")");
                     }
-                    XposedBridge.hookAllMethods(mw, "invoke", new LynxMwHook());
-                    XposedBridge.log(TAG + ": lynx-mw hook " + mw.getSimpleName());
+                    Xp.hookAllMethods(mw, "invoke", new LynxMwHook());
+                    Xp.log(TAG + ": lynx-mw hook " + mw.getSimpleName());
                 } catch (Throwable t) {
-                    XposedBridge.log(TAG + ": lynx-mw skip " + mwName);
+                    Xp.log(TAG + ": lynx-mw skip " + mwName);
                 }
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": lynx-cb diag skip " + t.getClass().getSimpleName());
+            Xp.log(TAG + ": lynx-cb diag skip " + t.getClass().getSimpleName());
         }
     }
 
     /** 万能入口监视：JSB 方法调用参数里找隐藏 uid */
-    private static class LynxMwHook extends XC_MethodHook {
+    private static class LynxMwHook extends Hook {
         private long last = 0L;
 
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             try {
                 if (!enabled || !visitorHidden || uids.isEmpty()) return;
                 int total = 0;
@@ -552,7 +695,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     long now = System.currentTimeMillis();
                     if (now - last > 800) {
                         last = now;
-                        XposedBridge.log(TAG + ": lynx-mw hidden-uid " + total
+                        Xp.log(TAG + ": lynx-mw hidden-uid " + total
                                 + " m=" + param.method.getName());
                     }
                 }
@@ -562,11 +705,11 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** JSB 回调过滤：在数据交给 JS 前移除含隐藏 uid 的列表元素 */
-    private static class LynxCbFilterHook extends XC_MethodHook {
+    private static class LynxCbFilterHook extends Hook {
         private long lastLog = 0L;
 
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             try {
                 if (!enabled || !visitorHidden || uids.isEmpty()) return;
                 int total = 0;
@@ -583,7 +726,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     long now = System.currentTimeMillis();
                     if (now - lastLog > 1000) {
                         lastLog = now;
-                        XposedBridge.log(TAG + ": lynx-cb pruned " + total + " item(s)");
+                        Xp.log(TAG + ": lynx-cb pruned " + total + " item(s)");
                     }
                 }
             } catch (Throwable ignored) {
@@ -681,11 +824,11 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** dump JSB 回调参数的类型与内容（找用户列表数据） */
-    private static class LynxCbHook extends XC_MethodHook {
+    private static class LynxCbHook extends Hook {
         private long last = 0L;
 
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 long now = System.currentTimeMillis();
                 if (now - last < 600) return;
@@ -715,7 +858,7 @@ public class MainHook implements IXposedHookLoadPackage {
                                 .append(es.length() > 250 ? es.substring(0, 250) : es);
                     }
                 }
-                XposedBridge.log(TAG + ": lynx-cb " + sb);
+                Xp.log(TAG + ": lynx-cb " + sb);
             } catch (Throwable ignored) {
             }
         }
@@ -730,26 +873,26 @@ public class MainHook implements IXposedHookLoadPackage {
     private static void installLynxHttpBodyFilter(ClassLoader cl) {
         try {
             Class<?> resp = cl.loadClass("com.lynx.jsbridge.network.HttpResponse");
-            XposedBridge.hookAllMethods(resp, "setHttpBody", new LynxBodyFilterHook());
-            XposedBridge.hookAllMethods(resp, "getHttpBody", new LynxGetBodyHook());
+            Xp.hookAllMethods(resp, "setHttpBody", new LynxBodyFilterHook());
+            Xp.hookAllMethods(resp, "getHttpBody", new LynxGetBodyHook());
             java.lang.reflect.Constructor<?>[] cs = resp.getDeclaredConstructors();
             for (java.lang.reflect.Constructor<?> cc : cs) {
                 StringBuilder sb = new StringBuilder();
                 for (Class<?> pt : cc.getParameterTypes()) sb.append(pt.getSimpleName()).append(',');
-                XposedBridge.log(TAG + ": lynx-resp-ctor (" + sb + ")");
+                Xp.log(TAG + ": lynx-resp-ctor (" + sb + ")");
             }
-            XposedBridge.log(TAG + ": lynx-body-filter hook setHttpBody+getHttpBody");
+            Xp.log(TAG + ": lynx-body-filter hook setHttpBody+getHttpBody");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": lynx-body-filter skip " + t.getClass().getSimpleName());
+            Xp.log(TAG + ": lynx-body-filter skip " + t.getClass().getSimpleName());
         }
     }
 
     /** Lynx 响应体读取点过滤（getHttpBody 返回过滤后的字节） */
-    private static class LynxGetBodyHook extends XC_MethodHook {
+    private static class LynxGetBodyHook extends Hook {
         private long lastDump = 0L;
 
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 Object r = param.getResult();
                 if (!(r instanceof byte[])) return;
@@ -769,7 +912,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     if (now - lastDump > 3000) {
                         lastDump = now;
                         String head = t.length() > 400 ? t.substring(0, 400) : t;
-                        XposedBridge.log(TAG + ": lynx-body-sample len=" + b.length + " " + head);
+                        Xp.log(TAG + ": lynx-body-sample len=" + b.length + " " + head);
                     }
                 }
                 if (!enabled || !visitorHidden || uids.isEmpty()) return;
@@ -784,10 +927,10 @@ public class MainHook implements IXposedHookLoadPackage {
                     param.setResult(root.toString().getBytes("UTF-8"));
                     String url = "";
                     try {
-                        url = String.valueOf(XposedHelpers.callMethod(param.thisObject, "getUrl"));
+                        url = String.valueOf(Xp.callMethod(param.thisObject, "getUrl"));
                     } catch (Throwable ignored) {
                     }
-                    XposedBridge.log(TAG + ": lynx-body pruned " + removed
+                    Xp.log(TAG + ": lynx-body pruned " + removed
                             + " item(s) url=" + shortUrl(url));
                 }
             } catch (Throwable ignored) {
@@ -796,11 +939,11 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** Lynx 响应体过滤：JSON 中含隐藏用户的数组元素整项移除 */
-    private static class LynxBodyFilterHook extends XC_MethodHook {
+    private static class LynxBodyFilterHook extends Hook {
         private long lastLog = 0L;
 
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             try {
                 if (!enabled || !visitorHidden || uids.isEmpty()) return;
                 Object a0 = param.args[0];
@@ -821,18 +964,18 @@ public class MainHook implements IXposedHookLoadPackage {
                 int removed = pruneHiddenUsers(root);
                 String url = "";
                 try {
-                    url = String.valueOf(XposedHelpers.callMethod(param.thisObject, "getUrl"));
+                    url = String.valueOf(Xp.callMethod(param.thisObject, "getUrl"));
                 } catch (Throwable ignored) {
                 }
                 if (removed > 0) {
                     param.args[0] = root.toString().getBytes("UTF-8");
-                    XposedBridge.log(TAG + ": lynx-body pruned " + removed
+                    Xp.log(TAG + ": lynx-body pruned " + removed
                             + " item(s) url=" + shortUrl(url));
                 } else {
                     long now = System.currentTimeMillis();
                     if (now - lastLog > 8000) {
                         lastLog = now;
-                        XposedBridge.log(TAG + ": lynx-body pass len=" + bytes.length
+                        Xp.log(TAG + ": lynx-body pass len=" + bytes.length
                                 + " url=" + shortUrl(url));
                     }
                 }
@@ -932,36 +1075,36 @@ public class MainHook implements IXposedHookLoadPackage {
             if (uid == null || !isHiddenUid(uid)) return;
             int unread = sessionItemUnread(item);
             if (unread < 0) {
-                XposedBridge.log(TAG + ": session-dot uid=" + uid
+                Xp.log(TAG + ": session-dot uid=" + uid
                         + " unread=N/A skip(type=" + (item == null ? "?" : item.getClass().getName()) + ")");
                 return;
             }
             Integer prev = dotLastUnread.get(uid);
             boolean fire = prev != null && unread > prev;
             dotLastUnread.put(uid, unread);
-            XposedBridge.log(TAG + ": session-dot uid=" + uid + " unread=" + unread
+            Xp.log(TAG + ": session-dot uid=" + uid + " unread=" + unread
                     + " prev=" + prev + " fire=" + fire);
             if (fire) signalHiddenMessageDot("session:" + uid);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": session-dot err " + t);
+            Xp.log(TAG + ": session-dot err " + t);
         }
     }
 
     private static void installMessageTitleGesture(ClassLoader cl) {
         try {
             Class<?> ma = cl.loadClass("com.ss.android.ugc.aweme.main.MainActivity");
-            XposedBridge.hookAllMethods(ma, "onResume", new MessageTitleResumeHook());
+            Xp.hookAllMethods(ma, "onResume", new MessageTitleResumeHook());
             startTitlePoll();
-            XposedBridge.log(TAG + ": message-title longpress hook installed");
+            Xp.log(TAG + ": message-title longpress hook installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": message-title longpress skip "
+            Xp.log(TAG + ": message-title longpress skip "
                     + t.getClass().getSimpleName());
         }
     }
 
-    private static class MessageTitleResumeHook extends XC_MethodHook {
+    private static class MessageTitleResumeHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 Object act = param.thisObject;
                 if (!(act instanceof android.app.Activity)) return;
@@ -1007,9 +1150,9 @@ public class MainHook implements IXposedHookLoadPackage {
                 // 停留消息页/聊天页时收到消息也能立即显示。
                 syncTitleDot(v);
                 messageTitleAttached = true;
-                if (isNew) XposedBridge.log(TAG + ": message-title longpress attached");
+                if (isNew) Xp.log(TAG + ": message-title longpress attached");
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": message-title attach failed " + t);
+                Xp.log(TAG + ": message-title attach failed " + t);
             }
         }
     }
@@ -1095,7 +1238,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private static void signalHiddenMessageDot(String reason) {
         if (!notifyMaskActive()) return;
         hiddenDotPending = true;
-        XposedBridge.log(TAG + ": hidden-message dot on (" + reason + ")");
+        Xp.log(TAG + ": hidden-message dot on (" + reason + ")");
         titleHandler().post(new Runnable() {
             @Override
             public void run() {
@@ -1135,14 +1278,14 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
                 tv.setCompoundDrawables(ds[0], ds[1], cachedDot, ds[3]);
                 tv.setCompoundDrawablePadding(dpToPx(v.getContext(), 6));
-                XposedBridge.log(TAG + ": title-dot SHOWN");
+                Xp.log(TAG + ": title-dot SHOWN");
             } else if (!want && isDot) {
                 android.graphics.drawable.Drawable orig = dotOriginals.get(v);
                 tv.setCompoundDrawables(ds[0], ds[1], orig, ds[3]);
-                XposedBridge.log(TAG + ": title-dot CLEARED");
+                Xp.log(TAG + ": title-dot CLEARED");
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": syncTitleDot err " + t);
+            Xp.log(TAG + ": syncTitleDot err " + t);
         }
     }
 
@@ -1154,14 +1297,29 @@ public class MainHook implements IXposedHookLoadPackage {
     // 逆向抖X case 1：hook 标签管理器 .(User):List，after 阶段替换返回的 tab type 列表。
     // 返回 List<Integer>，元素为 ProfileTabItem.LIZ()；清单来自 User.profileTabInfoStruct.a。
     // 40.8.0 = X.1010.LJJJJL ；41.3.0 = X.0wC0.LJJJLIIL（方法名也变了，故用数组兼容）。
-    private static final String[] PROFILE_TAB_METHODS = {"LJJJLIIL", "LJJJJL"};
+    private static final String[] PROFILE_TAB_METHODS = namesWithDefaults(
+            "aweme.profile.tab",
+            new String[]{"LJJJLIIL", "LJJJJL", "LJJJJLI", "LIZIZ", "LIZJ"});
+    /** 41.0.0：标签列表改由 PandaLiveDynamic 转发到 X.1ENk.LIZIZ/LIZJ(User):List */
+    private static final String[] PROFILE_TAB_CLASSES = {
+            "com.ss.android.ugc.aweme.profile.panda.PandaLiveDynamic",
+            "X.1ENk"};
 
     /** 安装个人主页标签隐藏 hook。 */
     private static void installProfileTabHide(ClassLoader cl) {
         String used = DexClassMap.resolve("profile_tab_manager", "X.0wC0");
         try {
-            Class<?> c = cl.loadClass(used);
+            java.util.List<Class<?>> classes = new java.util.ArrayList<>();
+            String fromTable = HookTable.className("aweme.profile.tab", null);
+            if (fromTable != null) {
+                try { classes.add(cl.loadClass(fromTable)); } catch (Throwable ignored) {}
+            }
+            try { classes.add(cl.loadClass(used)); } catch (Throwable ignored) {}
+            for (String cn : PROFILE_TAB_CLASSES) {
+                try { classes.add(cl.loadClass(cn)); } catch (Throwable ignored) {}
+            }
             int hooked = 0;
+            for (Class<?> c : classes)
             for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
                 boolean nameOk = false;
                 for (String nm : PROFILE_TAB_METHODS) {
@@ -1175,8 +1333,8 @@ public class MainHook implements IXposedHookLoadPackage {
                 String key = m.getDeclaringClass().getName() + "." + m.getName();
                 if (profileTabHookedClasses.contains(key)) continue;
                 profileTabHookedClasses.add(key);
-                XposedBridge.hookMethod(m, new ProfileTabListHook());
-                XposedBridge.log(TAG + ": profile-tab hook installed " + key);
+                Xp.hookMethod(m, new ProfileTabListHook());
+                Xp.log(TAG + ": profile-tab hook installed " + key);
                 hooked++;
             }
             DexClassMap.recordHook("profile_tab_manager", "个人页标签管理",
@@ -1184,15 +1342,15 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             DexClassMap.recordHook("profile_tab_manager", "个人页标签管理",
                     "X.1010", used, false, t.getClass().getSimpleName() + " " + t.getMessage());
-            XposedBridge.log(TAG + ": profile-tab hook skip " + t.getClass().getSimpleName()
+            Xp.log(TAG + ": profile-tab hook skip " + t.getClass().getSimpleName()
                     + " " + t.getMessage());
         }
     }
 
     /** hook 标签管理器的 (User):List 返回列表：收集清单 + 按勾选过滤 tab type。 */
-    private static class ProfileTabListHook extends XC_MethodHook {
+    private static class ProfileTabListHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 Object user = param.args != null && param.args.length > 0 ? param.args[0] : null;
                 if (user == null) return;
@@ -1339,19 +1497,19 @@ public class MainHook implements IXposedHookLoadPackage {
     private static void installProfileEntryHide(ClassLoader cl) {
         try {
             Class<?> ma = cl.loadClass("com.ss.android.ugc.aweme.main.MainActivity");
-            XposedBridge.hookAllMethods(ma, "onResume", new ProfileEntryScanHook());
-            XposedBridge.log(TAG + ": profile-entry hook MainActivity.onResume");
+            Xp.hookAllMethods(ma, "onResume", new ProfileEntryScanHook());
+            Xp.log(TAG + ": profile-entry hook MainActivity.onResume");
             // 数据层过滤（与 dyhelper-ProfileCardEntry 同思路）：从卡片入口列表里删掉名单项
             installCardEntryListFilter(cl);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": profile-entry skip " + t.getClass().getSimpleName());
+            Xp.log(TAG + ": profile-entry skip " + t.getClass().getSimpleName());
         }
     }
 
     /** 主页 resume 后启动一轮扫描（覆盖首次进入与切回） */
-    private static class ProfileEntryScanHook extends XC_MethodHook {
+    private static class ProfileEntryScanHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 Object o = param.thisObject;
                 if (!(o instanceof android.app.Activity)) return;
@@ -1412,21 +1570,21 @@ public class MainHook implements IXposedHookLoadPackage {
             for (java.lang.reflect.Method m : svc.getDeclaredMethods()) {
                 if (m.getParameterTypes().length == 0) continue;
                 try {
-                    XposedBridge.hookAllMethods(svc, m.getName(), new CardEntryListFilter());
+                    Xp.hookAllMethods(svc, m.getName(), new CardEntryListFilter());
                     n++;
                 } catch (Throwable ignored) {
                 }
             }
-            XposedBridge.log(TAG + ": card-entry list filter hooks " + n);
+            Xp.log(TAG + ": card-entry list filter hooks " + n);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": card-entry filter skip " + t.getClass().getSimpleName());
+            Xp.log(TAG + ": card-entry filter skip " + t.getClass().getSimpleName());
         }
         // 兜底：Parcelable 反序列化时也会构造
         try {
             Class<?> info = cl.loadClass(
                     "com.ss.android.ugc.aweme.profile.model.CardEntriesInfoV3");
-            XposedBridge.hookAllConstructors(info, new CardEntryListFilter());
-            XposedBridge.log(TAG + ": card-entry ctor hook ok");
+            Xp.hookAllConstructors(info, new CardEntryListFilter());
+            Xp.log(TAG + ": card-entry ctor hook ok");
         } catch (Throwable ignored) {
         }
         // v12：KMP 路径（当前抖音主页卡片入口主要走这里）
@@ -1458,14 +1616,14 @@ public class MainHook implements IXposedHookLoadPackage {
                 for (Class<?> p : ps) if (java.util.Map.class.isAssignableFrom(p)) { hasMap = true; break; }
                 if (!hasMap || m.getReturnType() != void.class) continue;
                 try {
-                    XposedBridge.hookMethod(m, new KmpViewModelBindHook());
+                    Xp.hookMethod(m, new KmpViewModelBindHook());
                     hooked++;
                 } catch (Throwable ignored) {
                 }
             }
-            XposedBridge.log(TAG + ": kmp vm bind hooks " + hooked);
+            Xp.log(TAG + ": kmp vm bind hooks " + hooked);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": kmp vm bind skip " + t.getClass().getSimpleName());
+            Xp.log(TAG + ": kmp vm bind skip " + t.getClass().getSimpleName());
         }
         // (2) 每个 cell 绑定时收集入口清单（卡片 id/type/title）
         try {
@@ -1477,14 +1635,14 @@ public class MainHook implements IXposedHookLoadPackage {
                 Class<?>[] ps = m.getParameterTypes();
                 if (ps.length < 2 || !ps[1].getName().contains("CardEntry")) continue;
                 try {
-                    XposedBridge.hookMethod(m, new KmpCellBindHook());
+                    Xp.hookMethod(m, new KmpCellBindHook());
                     hooked++;
                 } catch (Throwable ignored) {
                 }
             }
-            XposedBridge.log(TAG + ": kmp cell bind hooks " + hooked);
+            Xp.log(TAG + ": kmp cell bind hooks " + hooked);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": kmp cell bind skip " + t.getClass().getSimpleName());
+            Xp.log(TAG + ": kmp cell bind skip " + t.getClass().getSimpleName());
         }
         // (3) hook MutableStateFlow.setValue：拦截 cards 列表发射并过滤
         try {
@@ -1495,21 +1653,21 @@ public class MainHook implements IXposedHookLoadPackage {
                 Class<?>[] ps = m.getParameterTypes();
                 if (ps.length != 1) continue;
                 try {
-                    XposedBridge.hookMethod(m, new KmpFlowSetHook());
+                    Xp.hookMethod(m, new KmpFlowSetHook());
                     hooked++;
                 } catch (Throwable ignored) {
                 }
             }
-            XposedBridge.log(TAG + ": kmp flow setValue hooks " + hooked);
+            Xp.log(TAG + ": kmp flow setValue hooks " + hooked);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": kmp flow setValue skip " + t.getClass().getSimpleName());
+            Xp.log(TAG + ": kmp flow setValue skip " + t.getClass().getSimpleName());
         }
     }
 
     /** v12：hook ViewModel 绑定方法，找到承载 CardCellViewModel 列表的 MutableStateFlow 存 TLS */
-    private static class KmpViewModelBindHook extends XC_MethodHook {
+    private static class KmpViewModelBindHook extends Hook {
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             try {
                 Object vm = param.thisObject;
                 if (vm == null) return;
@@ -1583,7 +1741,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     if (ps[0] != Object.class && !java.util.Collection.class.isAssignableFrom(ps[0])
                             && ps[0] != java.util.List.class && !ps[0].isInterface()) continue;
                     try {
-                        XposedBridge.hookMethod(m, new KmpFlowSetHook());
+                        Xp.hookMethod(m, new KmpFlowSetHook());
                         hooked++;
                     } catch (Throwable ignored) {
                     }
@@ -1597,9 +1755,9 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** v12：hook MutableStateFlow.setValue，拦截 cards 列表发射，按标识逐个过滤 */
-    private static class KmpFlowSetHook extends XC_MethodHook {
+    private static class KmpFlowSetHook extends Hook {
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             try {
                 Object targetFlow = kmpCardsFlowRef.get();
                 if (targetFlow == null || param.thisObject != targetFlow) return;
@@ -1666,9 +1824,9 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** v12：hook CardCellViewModel 绑定，收集单个 CardEntry */
-    private static class KmpCellBindHook extends XC_MethodHook {
+    private static class KmpCellBindHook extends Hook {
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             try {
                 if (param.args.length < 2) return;
                 Object cardEntry = param.args[1];
@@ -1679,11 +1837,11 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** 过滤参数里的卡片入口列表 */
-    private static class CardEntryListFilter extends XC_MethodHook {
+    private static class CardEntryListFilter extends Hook {
         private static long lastLog = 0L;
 
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             try {
                 // v12：收集清单始终进行（不受开关/名单限制），否则首次无法发现入口
                 boolean doFilter = enabled && profileEntryEnabled
@@ -1712,7 +1870,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     long now = System.currentTimeMillis();
                     if (now - lastLog > 800) {
                         lastLog = now;
-                        XposedBridge.log(TAG + ": card-entry filtered " + removed
+                        Xp.log(TAG + ": card-entry filtered " + removed
                                 + " via " + param.method.getName()
                                 + " discovered=" + discoveredProfileEntries.size());
                     }
@@ -2071,7 +2229,7 @@ public class MainHook implements IXposedHookLoadPackage {
         try {
             Class<?> c = cl.loadClass(
                     "com.ss.android.ugc.aweme.im.business.cleanstoragepage.view.CleanStorageAdapter");
-            XposedBridge.hookAllMethods(c, "onBindBasicViewHolder", new CleanRowFilter());
+            Xp.hookAllMethods(c, "onBindBasicViewHolder", new CleanRowFilter());
             // 41.3.0：聊天记录管理页改为 v2 ConversationCleanAdapter（onBindViewHolder），
             // args 同样是 (holder,position)，直接复用 CleanRowFilter 的按昵称压行逻辑。
             int v2 = 0;
@@ -2090,32 +2248,32 @@ public class MainHook implements IXposedHookLoadPackage {
                 v2 += hookByArity(vh2, new String[]{"B3"}, 1,
                         new CleanV2HolderHook(), "clean-v2-holder");
             } catch (Throwable t2) {
-                XposedBridge.log(TAG + ": clean-v2 hook skip " + t2);
+                Xp.log(TAG + ": clean-v2 hook skip " + t2);
             }
             // RecyclerView 布局后会重置行尺寸，需在布局完成后再纠正一次
-            Class<?> rvCls = XposedHelpers.findClass(
+            Class<?> rvCls = Xp.findClass(
                     "androidx.recyclerview.widget.RecyclerView", cl);
-            XposedBridge.hookAllMethods(rvCls, "onLayout", new CleanRvLayoutHook());
-            XposedBridge.hookAllMethods(rvCls, "onMeasure", new CleanRvMeasureHook());
+            Xp.hookAllMethods(rvCls, "onLayout", new CleanRvLayoutHook());
+            Xp.hookAllMethods(rvCls, "onMeasure", new CleanRvMeasureHook());
             // 滑动兜底：滑动不触发 measure/layout，bind 时昵称可能未就绪，
             // 用 dispatchDraw 每帧（节流 400ms）扫描可见行压掉隐藏联系人。
-            XposedBridge.hookAllMethods(rvCls, "dispatchDraw", new CleanDrawHook());
-            XposedBridge.log(TAG + ": clean-storage filter hook ok v2=" + v2);
+            Xp.hookAllMethods(rvCls, "dispatchDraw", new CleanDrawHook());
+            Xp.log(TAG + ": clean-storage filter hook ok v2=" + v2);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": clean-storage skip " + t.getClass().getSimpleName());
+            Xp.log(TAG + ": clean-storage skip " + t.getClass().getSimpleName());
         }
     }
 
     /** 绑定行后按昵称决定是否压掉该行 */
-    private static class CleanRowFilter extends XC_MethodHook {
+    private static class CleanRowFilter extends Hook {
         private long lastLog = 0L;
 
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 Object holder = param.args[0];
                 if (holder == null) return;
-                Object itemView = XposedHelpers.getObjectField(holder, "itemView");
+                Object itemView = Xp.getObjectField(holder, "itemView");
                 if (!(itemView instanceof android.view.View)) return;
                 android.view.View row = (android.view.View) itemView;
 
@@ -2150,7 +2308,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     long now = System.currentTimeMillis();
                     if (now - lastLog > 800) {
                         lastLog = now;
-                        XposedBridge.log(TAG + ": clean-row hidden " + title);
+                        Xp.log(TAG + ": clean-row hidden " + title);
                     }
                 } else {
                     // 复用行可能被上次压过，恢复原样
@@ -2172,12 +2330,12 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** v2 聊天记录管理页：ConversationViewHolder.B3(item) 的 thisObject 就是 holder。 */
-    private static class CleanV2HolderHook extends XC_MethodHook {
+    private static class CleanV2HolderHook extends Hook {
         private long lastLog = 0L;
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
-                Object itemView = XposedHelpers.getObjectField(param.thisObject, "itemView");
+                Object itemView = Xp.getObjectField(param.thisObject, "itemView");
                 if (!(itemView instanceof android.view.View)) return;
                 android.view.View row = (android.view.View) itemView;
                 boolean hide = false;
@@ -2197,7 +2355,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     long now = System.currentTimeMillis();
                     if (now - lastLog > 800) {
                         lastLog = now;
-                        XposedBridge.log(TAG + ": clean-v2 row hidden " + title);
+                        Xp.log(TAG + ": clean-v2 row hidden " + title);
                     }
                 } else {
                     if (lp != null && lp.height == 0) {
@@ -2245,7 +2403,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 // 必须 getCurrentList() 复制后 submitList()，否则 NoSuchFieldError。
                 Object raw = null;
                 try {
-                    raw = XposedHelpers.getObjectField(adapter, "x");
+                    raw = Xp.getObjectField(adapter, "x");
                 } catch (Throwable ignored) {
                 }
                 if (raw instanceof java.util.List) {
@@ -2264,13 +2422,13 @@ public class MainHook implements IXposedHookLoadPackage {
                         }
                     }
                     if (removed > 0) {
-                        XposedHelpers.callMethod(adapter, "notifyDataSetChanged");
-                        XposedBridge.log(TAG + ": clean-data removed " + removed
+                        Xp.callMethod(adapter, "notifyDataSetChanged");
+                        Xp.log(TAG + ": clean-data removed " + removed
                                 + " left=" + list.size());
                     }
                     return;
                 }
-                Object current = XposedHelpers.callMethod(adapter, "getCurrentList");
+                Object current = Xp.callMethod(adapter, "getCurrentList");
                 if (!(current instanceof java.util.List)) return;
                 java.util.List<Object> copy = new java.util.ArrayList<>((java.util.List<?>) current);
                 int removed = 0;
@@ -2284,45 +2442,45 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                 }
                 if (removed > 0) {
-                    XposedHelpers.callMethod(adapter, "submitList", copy);
-                    XposedBridge.log(TAG + ": clean-data submitList removed " + removed
+                    Xp.callMethod(adapter, "submitList", copy);
+                    Xp.log(TAG + ": clean-data submitList removed " + removed
                             + " left=" + copy.size());
                 }
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": clean-data failed " + t.getClass().getSimpleName());
+                Xp.log(TAG + ": clean-data failed " + t.getClass().getSimpleName());
             }
         }
     }
 
     /** 测量前把隐藏行设为 GONE（RecyclerView 会跳过 GONE 子项，真正塌陷） */
-    private static class CleanRvMeasureHook extends XC_MethodHook {
+    private static class CleanRvMeasureHook extends Hook {
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             applyCleanCollapse(param.thisObject, true);
         }
     }
 
     /** 清理页 RecyclerView 布局完成后再压一次隐藏行 */
-    private static class CleanRvLayoutHook extends XC_MethodHook {
+    private static class CleanRvLayoutHook extends Hook {
         private long lastLog = 0L;
 
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 if (!enabled || !cleanStorageHidden) return;
                 if (names == null || names.isEmpty()) return;
                 Object rv = param.thisObject;
                 if (rv == null) return;
-                Object ad = XposedHelpers.callMethod(rv, "getAdapter");
+                Object ad = Xp.callMethod(rv, "getAdapter");
                 if (ad == null) return;
                 String an = ad.getClass().getName();
                 String anl = an.toLowerCase(java.util.Locale.ROOT);
                 if (!anl.contains("clean")) return;
 
-                int n = (Integer) XposedHelpers.callMethod(rv, "getChildCount");
+                int n = (Integer) Xp.callMethod(rv, "getChildCount");
                 int hidden = 0;
                 for (int i = 0; i < n; i++) {
-                    Object o = XposedHelpers.callMethod(rv, "getChildAt", i);
+                    Object o = Xp.callMethod(rv, "getChildAt", i);
                     if (!(o instanceof android.view.View)) continue;
                     android.view.View cv = (android.view.View) o;
                     android.view.ViewGroup.LayoutParams lp = cv.getLayoutParams();
@@ -2343,7 +2501,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     long now = System.currentTimeMillis();
                     if (now - lastLog > 3000) {
                         lastLog = now;
-                        XposedBridge.log(TAG + ": clean-rv collapsed " + hidden);
+                        Xp.log(TAG + ": clean-rv collapsed " + hidden);
                     }
                 }
             } catch (Throwable ignored) {
@@ -2357,15 +2515,15 @@ public class MainHook implements IXposedHookLoadPackage {
      * onBind 时昵称可能还没渲染，导致隐藏行重现。每帧 dispatchDraw 前扫描可见 child 压行。
      * 仅作用于 clean adapter，带节流，避免全局性能损耗。
      */
-    private static class CleanDrawHook extends XC_MethodHook {
+    private static class CleanDrawHook extends Hook {
         private long last = 0L;
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             try {
                 long now = System.currentTimeMillis();
                 if (now - last < 400) return;
                 Object rv = param.thisObject;
-                Object ad = XposedHelpers.callMethod(rv, "getAdapter");
+                Object ad = Xp.callMethod(rv, "getAdapter");
                 if (ad == null) return;
                 String an = ad.getClass().getName().toLowerCase(java.util.Locale.ROOT);
                 if (!an.contains("clean")) return;
@@ -2381,13 +2539,13 @@ public class MainHook implements IXposedHookLoadPackage {
             if (!enabled || !cleanStorageHidden) return;
             if (names == null || names.isEmpty()) return;
             if (rv == null) return;
-            Object ad = XposedHelpers.callMethod(rv, "getAdapter");
+            Object ad = Xp.callMethod(rv, "getAdapter");
             if (ad == null) return;
             String an = ad.getClass().getName();
             if (!an.toLowerCase(java.util.Locale.ROOT).contains("clean")) return;
-            int n = (Integer) XposedHelpers.callMethod(rv, "getChildCount");
+            int n = (Integer) Xp.callMethod(rv, "getChildCount");
             for (int i = 0; i < n; i++) {
-                Object o = XposedHelpers.callMethod(rv, "getChildAt", i);
+                Object o = Xp.callMethod(rv, "getChildAt", i);
                 if (!(o instanceof android.view.View)) continue;
                 android.view.View cv = (android.view.View) o;
                 String t = rowTitle(cv);
@@ -2451,19 +2609,19 @@ public class MainHook implements IXposedHookLoadPackage {
      */
     private static void installSidebarEntryHide(ClassLoader cl) {
         try {
-            XposedBridge.hookAllMethods(android.widget.TextView.class, "setText",
+            Xp.hookAllMethods(android.widget.TextView.class, "setText",
                     new EntryTextHook());
-            XposedBridge.log(TAG + ": sidebar-entry hook TextView.setText");
+            Xp.log(TAG + ": sidebar-entry hook TextView.setText");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": sidebar-entry skip " + t.getClass().getSimpleName());
+            Xp.log(TAG + ": sidebar-entry skip " + t.getClass().getSimpleName());
         }
         // 每次布局后纠正：抖音再次打开侧边栏会按原始行列重排，需重新移除并补位
         try {
-            XposedBridge.hookAllMethods(android.widget.GridLayout.class, "onLayout",
+            Xp.hookAllMethods(android.widget.GridLayout.class, "onLayout",
                     new GridLayoutFixHook());
-            XposedBridge.log(TAG + ": sidebar-entry hook GridLayout.onLayout");
+            Xp.log(TAG + ": sidebar-entry hook GridLayout.onLayout");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": grid-fix skip " + t.getClass().getSimpleName());
+            Xp.log(TAG + ": grid-fix skip " + t.getClass().getSimpleName());
         }
         // v11.12：面板 View 会被缓存复用，重新打开时不一定再走 setText。
         // 每次布局/重新可见时主动扫一遍面板内入口，实现「实时隐藏」。
@@ -2473,25 +2631,25 @@ public class MainHook implements IXposedHookLoadPackage {
         };
         for (String cn : nsvClasses) {
             try {
-                Class<?> nsv = XposedHelpers.findClassIfExists(cn, cl);
+                Class<?> nsv = Xp.findClassIfExists(cn, cl);
                 if (nsv == null) {
-                    XposedBridge.log(TAG + ": sidebar-layout miss " + cn);
+                    Xp.log(TAG + ": sidebar-layout miss " + cn);
                     continue;
                 }
                 // 不依赖 onLayout 是否被该混淆类重写：构造时挂全局布局监听，
                 // 面板每次显示/重新布局都会回调，覆盖缓存复用场景。
-                XposedBridge.hookAllConstructors(nsv, new SidebarCtorHook());
-                XposedBridge.log(TAG + ": sidebar-entry hook ctor " + nsv.getSimpleName());
+                Xp.hookAllConstructors(nsv, new SidebarCtorHook());
+                Xp.log(TAG + ": sidebar-entry hook ctor " + nsv.getSimpleName());
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": sidebar-layout skip " + cn + " " + t);
+                Xp.log(TAG + ": sidebar-layout skip " + cn + " " + t);
             }
         }
     }
 
     /** v11.12：侧滑栏容器构造时挂全局布局监听（应对 View 缓存复用） */
-    private static class SidebarCtorHook extends XC_MethodHook {
+    private static class SidebarCtorHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 Object o = param.thisObject;
                 if (!(o instanceof android.view.View)) return;
@@ -2500,9 +2658,9 @@ public class MainHook implements IXposedHookLoadPackage {
                         new SidebarGlobalLayoutListener(root));
                 root.getViewTreeObserver().addOnPreDrawListener(
                         new SidebarPreDrawListener(root));
-                XposedBridge.log(TAG + ": sidebar global-layout attached");
+                Xp.log(TAG + ": sidebar global-layout attached");
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": sidebar global-layout fail " + t);
+                Xp.log(TAG + ": sidebar global-layout fail " + t);
             }
         }
     }
@@ -2617,9 +2775,9 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** 文本设置时判断是否需要处理（先快速过滤，避免给所有 setText 都排任务） */
-    private static class EntryTextHook extends XC_MethodHook {
+    private static class EntryTextHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 if (!enabled) return;
                 Object a0 = param.args[0];
@@ -2852,7 +3010,7 @@ public class MainHook implements IXposedHookLoadPackage {
             }
             gl.requestLayout();
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": relayout failed " + t);
+            Xp.log(TAG + ": relayout failed " + t);
         }
     }
 
@@ -3103,7 +3261,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 long now = System.currentTimeMillis();
                 if (now - lastLog > 800) {
                     lastLog = now;
-                    XposedBridge.log(TAG + ": sidebar-entry hidden " + name
+                    Xp.log(TAG + ": sidebar-entry hidden " + name
                             + " (" + (kind == 1 ? "left" : "right") + ") " + result);
                 }
             } catch (Throwable ignored) {
@@ -3112,9 +3270,9 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** 布局完成后纠正侧边栏网格：把对应名单里的入口重新移除并补位（左右面板都处理） */
-    private static class GridLayoutFixHook extends XC_MethodHook {
+    private static class GridLayoutFixHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 if (!enabled) return;
                 Object o = param.thisObject;
@@ -3170,7 +3328,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 gl.postDelayed(new RelayoutTask(gl, cols), 400);
             } catch (Throwable ignored) {
             }
-            XposedBridge.log(TAG + ": grid-fix removed " + del.size());
+            Xp.log(TAG + ": grid-fix removed " + del.size());
         } catch (Throwable ignored) {
         }
     }
@@ -3221,26 +3379,26 @@ public class MainHook implements IXposedHookLoadPackage {
         int ok = 0;
         try {
             Class<?> oc = cl.loadClass("okhttp3.OkHttpClient");
-            XposedBridge.hookAllMethods(oc, "newCall", new OkhttpUrlSpy());
-            XposedBridge.log(TAG + ": url-spy okhttp newCall");
+            Xp.hookAllMethods(oc, "newCall", new OkhttpUrlSpy());
+            Xp.log(TAG + ": url-spy okhttp newCall");
             ok++;
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": url-spy okhttp skip");
+            Xp.log(TAG + ": url-spy okhttp skip");
         }
         try {
             Class<?> hri = cl.loadClass("com.bytedance.ttnet.http.HttpRequestInfo");
             for (java.lang.reflect.Method m : hri.getDeclaredMethods()) {
                 StringBuilder sb = new StringBuilder();
                 for (Class<?> pt : m.getParameterTypes()) sb.append(pt.getSimpleName()).append(',');
-                XposedBridge.log(TAG + ": ttnet-m HttpRequestInfo#" + m.getName() + "(" + sb + ")");
+                Xp.log(TAG + ": ttnet-m HttpRequestInfo#" + m.getName() + "(" + sb + ")");
             }
             for (java.lang.reflect.Field fd : hri.getDeclaredFields()) {
-                XposedBridge.log(TAG + ": ttnet-f HttpRequestInfo." + fd.getName()
+                Xp.log(TAG + ": ttnet-f HttpRequestInfo." + fd.getName()
                         + " : " + fd.getType().getSimpleName());
             }
             ok++;
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": url-spy ttnet skip");
+            Xp.log(TAG + ": url-spy ttnet skip");
         }
         // 字节 retrofit2 的请求对象（Java 层，TTNet 之前的必经点）
         try {
@@ -3248,16 +3406,16 @@ public class MainHook implements IXposedHookLoadPackage {
             for (java.lang.reflect.Method m : rc.getDeclaredMethods()) {
                 StringBuilder sb = new StringBuilder();
                 for (Class<?> pt : m.getParameterTypes()) sb.append(pt.getSimpleName()).append(',');
-                XposedBridge.log(TAG + ": rt-m Request#" + m.getName() + "(" + sb + ")");
+                Xp.log(TAG + ": rt-m Request#" + m.getName() + "(" + sb + ")");
             }
             for (java.lang.reflect.Field fd : rc.getDeclaredFields()) {
-                XposedBridge.log(TAG + ": rt-f Request." + fd.getName()
+                Xp.log(TAG + ": rt-f Request." + fd.getName()
                         + " : " + fd.getType().getSimpleName());
             }
-            XposedBridge.hookAllConstructors(rc, new RetrofitReqHook());
-            XposedBridge.log(TAG + ": rt-hook Request ctor ok");
+            Xp.hookAllConstructors(rc, new RetrofitReqHook());
+            Xp.log(TAG + ": rt-hook Request ctor ok");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": rt-hook skip " + t.getClass().getSimpleName());
+            Xp.log(TAG + ": rt-hook skip " + t.getClass().getSimpleName());
         }
         // 字节 retrofit2 的请求对象（Java 层，TTNet 之前的必经点）
         try {
@@ -3265,26 +3423,26 @@ public class MainHook implements IXposedHookLoadPackage {
             for (java.lang.reflect.Method m : rc.getDeclaredMethods()) {
                 StringBuilder sb = new StringBuilder();
                 for (Class<?> pt : m.getParameterTypes()) sb.append(pt.getSimpleName()).append(',');
-                XposedBridge.log(TAG + ": rt-m Request#" + m.getName() + "(" + sb + ")");
+                Xp.log(TAG + ": rt-m Request#" + m.getName() + "(" + sb + ")");
             }
             for (java.lang.reflect.Field fd : rc.getDeclaredFields()) {
-                XposedBridge.log(TAG + ": rt-f Request." + fd.getName()
+                Xp.log(TAG + ": rt-f Request." + fd.getName()
                         + " : " + fd.getType().getSimpleName());
             }
-            XposedBridge.hookAllConstructors(rc, new RetrofitReqHook());
-            XposedBridge.log(TAG + ": rt-hook Request ctor ok");
+            Xp.hookAllConstructors(rc, new RetrofitReqHook());
+            Xp.log(TAG + ": rt-hook Request ctor ok");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": rt-hook skip " + t.getClass().getSimpleName());
+            Xp.log(TAG + ": rt-hook skip " + t.getClass().getSimpleName());
         }
-        XposedBridge.log(TAG + ": url-spy installed " + ok);
+        Xp.log(TAG + ": url-spy installed " + ok);
     }
 
     /** retrofit Request 构造：打印访问/主页相关 URL */
-    private static class RetrofitReqHook extends XC_MethodHook {
+    private static class RetrofitReqHook extends Hook {
         private long last = 0L;
 
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 Object self = param.thisObject;
                 if (self == null) return;
@@ -3298,7 +3456,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
                 if (url.isEmpty()) {
                     try {
-                        url = String.valueOf(XposedHelpers.callMethod(self, "url"));
+                        url = String.valueOf(Xp.callMethod(self, "url"));
                     } catch (Throwable ignored) {
                     }
                 }
@@ -3315,24 +3473,24 @@ public class MainHook implements IXposedHookLoadPackage {
                 long now = System.currentTimeMillis();
                 if (now - last < 300) return;
                 last = now;
-                XposedBridge.log(TAG + ": rt-hit " + (url.length() > 500 ? url.substring(0, 500) : url));
+                Xp.log(TAG + ": rt-hit " + (url.length() > 500 ? url.substring(0, 500) : url));
             } catch (Throwable ignored) {
             }
         }
     }
 
     /** okhttp newCall：打印访问相关 URL */    /** okhttp newCall：打印访问相关 URL */    /** okhttp newCall：打印访问相关 URL */
-    private static class OkhttpUrlSpy extends XC_MethodHook {
+    private static class OkhttpUrlSpy extends Hook {
         private long last = 0L;
 
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 for (Object a : param.args) {
                     if (a == null) continue;
                     String url = "";
                     try {
-                        url = String.valueOf(XposedHelpers.callMethod(a, "url"));
+                        url = String.valueOf(Xp.callMethod(a, "url"));
                     } catch (Throwable t) {
                         continue;
                     }
@@ -3341,7 +3499,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     long now = System.currentTimeMillis();
                     if (now - last < 500) return;
                     last = now;
-                    XposedBridge.log(TAG + ": url-spy " + shortUrl(url));
+                    Xp.log(TAG + ": url-spy " + shortUrl(url));
                 }
             } catch (Throwable ignored) {
             }
@@ -3359,15 +3517,15 @@ public class MainHook implements IXposedHookLoadPackage {
         for (String cn : cls) {
             try {
                 Class<?> c = cl.loadClass(cn);
-                XposedBridge.hookAllMethods(c, "onEvent", new VisitBlockHook());
-                XposedBridge.hookAllMethods(c, "onEventV3", new VisitBlockHook());
-                XposedBridge.log(TAG + ": applog spy on " + cn);
+                Xp.hookAllMethods(c, "onEvent", new VisitBlockHook());
+                Xp.hookAllMethods(c, "onEventV3", new VisitBlockHook());
+                Xp.log(TAG + ": applog spy on " + cn);
                 ok++;
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": applog spy skip " + cn);
+                Xp.log(TAG + ": applog spy skip " + cn);
             }
         }
-        XposedBridge.log(TAG + ": applog spy installed " + ok);
+        Xp.log(TAG + ": applog spy installed " + ok);
         // dump Lynx 网络模块签名（HttpResponse/HttpRequest/CallbackImpl）
         String[] netCls = {"com.lynx.jsbridge.network.HttpResponse",
                 "com.lynx.jsbridge.network.HttpRequest",
@@ -3377,28 +3535,28 @@ public class MainHook implements IXposedHookLoadPackage {
                 Class<?> c = cl.loadClass(cn);
                 java.lang.reflect.Field[] flds = c.getDeclaredFields();
                 for (java.lang.reflect.Field f : flds) {
-                    XposedBridge.log(TAG + ": lynxnet-field " + c.getSimpleName()
+                    Xp.log(TAG + ": lynxnet-field " + c.getSimpleName()
                             + "." + f.getName() + " : " + f.getType().getSimpleName());
                 }
                 java.lang.reflect.Method[] ms = c.getDeclaredMethods();
                 for (java.lang.reflect.Method m : ms) {
                     StringBuilder sb = new StringBuilder();
                     for (Class<?> pt : m.getParameterTypes()) sb.append(pt.getSimpleName()).append(',');
-                    XposedBridge.log(TAG + ": lynxnet " + c.getSimpleName()
+                    Xp.log(TAG + ": lynxnet " + c.getSimpleName()
                             + "#" + m.getName() + "(" + sb + ")");
                 }
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": lynxnet skip " + cn);
+                Xp.log(TAG + ": lynxnet skip " + cn);
             }
         }
     }
 
     /** 拦截隐藏联系人的「进入主页」埋点上报：服务端不记录访问 → 不出现在经常访问/访问记录 */
-    private static class VisitBlockHook extends XC_MethodHook {
+    private static class VisitBlockHook extends Hook {
         private long lastLog = 0L;
 
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             try {
                 if (!enabled || !visitorHidden || uids.isEmpty()) return;
                 boolean targetEvent = false;
@@ -3422,7 +3580,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 long now = System.currentTimeMillis();
                 if (now - lastLog > 1500) {
                     lastLog = now;
-                    XposedBridge.log(TAG + ": visit-block enter_personal_tab (hidden uid)");
+                    Xp.log(TAG + ": visit-block enter_personal_tab (hidden uid)");
                 }
             } catch (Throwable ignored) {
             }
@@ -3430,11 +3588,11 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** 埋点事件监视：dump 含 visit/profile/homepage 的事件名 */
-    private static class VisitEventSpy extends XC_MethodHook {
+    private static class VisitEventSpy extends Hook {
         private long last = 0L;
 
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 StringBuilder sb = new StringBuilder(param.method.getName());
                 boolean relevant = false;
@@ -3463,7 +3621,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 long now = System.currentTimeMillis();
                 if (now - last < 300) return;
                 last = now;
-                XposedBridge.log(TAG + ": evt " + sb);
+                Xp.log(TAG + ": evt " + sb);
             } catch (Throwable ignored) {
             }
         }
@@ -3496,9 +3654,9 @@ public class MainHook implements IXposedHookLoadPackage {
         for (String cn : probe) {
             try {
                 cl.loadClass(cn);
-                XposedBridge.log(TAG + ": probe OK   " + cn);
+                Xp.log(TAG + ": probe OK   " + cn);
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": probe MISS " + cn);
+                Xp.log(TAG + ": probe MISS " + cn);
             }
         }
 
@@ -3509,31 +3667,31 @@ public class MainHook implements IXposedHookLoadPackage {
                     "processData", "loadTemplate"};
             for (String m : names) {
                 try {
-                    XposedBridge.hookAllMethods(lv, m, new LynxDataDiagHook());
-                    XposedBridge.log(TAG + ": lynx-data hook " + m);
+                    Xp.hookAllMethods(lv, m, new LynxDataDiagHook());
+                    Xp.log(TAG + ": lynx-data hook " + m);
                 } catch (Throwable ignored) {
                 }
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": lynx-data hook skip (" + t.getClass().getSimpleName() + ")");
+            Xp.log(TAG + ": lynx-data hook skip (" + t.getClass().getSimpleName() + ")");
         }
 
         // 3) Lynx 列表 item 绑定：dump 节点数据（判断能否从组件拿 uid）
         try {
             Class<?> ad = cl.loadClass("com.lynx.tasm.behavior.ui.list.UIListAdapter");
-            XposedBridge.hookAllMethods(ad, "getItem", new LynxItemDiagHook());
-            XposedBridge.log(TAG + ": lynx-item hook getItem");
+            Xp.hookAllMethods(ad, "getItem", new LynxItemDiagHook());
+            Xp.log(TAG + ": lynx-item hook getItem");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": lynx-item hook skip (" + t.getClass().getSimpleName() + ")");
+            Xp.log(TAG + ": lynx-item hook skip (" + t.getClass().getSimpleName() + ")");
         }
 
         // 4) okhttp 响应 URL 诊断：定位观看历史用户列表接口（只打印 URL，不读 body）
         try {
             Class<?> respCls = cl.loadClass("okhttp3.Response");
-            XposedBridge.hookAllMethods(respCls, "body", new UrlDiagHook());
-            XposedBridge.log(TAG + ": okhttp-url hook body()");
+            Xp.hookAllMethods(respCls, "body", new UrlDiagHook());
+            Xp.log(TAG + ": okhttp-url hook body()");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": okhttp-url hook skip (" + t.getClass().getSimpleName() + ")");
+            Xp.log(TAG + ": okhttp-url hook skip (" + t.getClass().getSimpleName() + ")");
         }
         // 5) TTNet / 字节网络库探测
         String[] netProbe = {
@@ -3545,16 +3703,16 @@ public class MainHook implements IXposedHookLoadPackage {
         for (String cn : netProbe) {
             try {
                 cl.loadClass(cn);
-                XposedBridge.log(TAG + ": probe OK   " + cn);
+                Xp.log(TAG + ": probe OK   " + cn);
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": probe MISS " + cn);
+                Xp.log(TAG + ": probe MISS " + cn);
             }
         }
 
-        XposedBridge.log(TAG + ": json-user-filter diag ready");
+        Xp.log(TAG + ": json-user-filter diag ready");
 
-        XposedBridge.log(TAG + ": [disabled] cls dump");
-        XposedBridge.log(TAG + ": [disabled] cls dump");
+        Xp.log(TAG + ": [disabled] cls dump");
+        Xp.log(TAG + ": [disabled] cls dump");
         // 6) DexFile 枚举：扫出 Lynx 网络/观看历史相关类名（启动即打印）
         dumpClassNames(cl, new String[]{"httpservice", "xhr", "httpmodule",
                 "lynx.network", "lynxresource", "lynx.env", "lynx.service"});
@@ -3565,19 +3723,19 @@ public class MainHook implements IXposedHookLoadPackage {
             for (java.lang.reflect.Method m : fm.getDeclaredMethods()) {
                 StringBuilder sb = new StringBuilder();
                 for (Class<?> pt : m.getParameterTypes()) sb.append(pt.getSimpleName()).append(',');
-                XposedBridge.log(TAG + ": fetchm " + m.getName() + "(" + sb + ")");
+                Xp.log(TAG + ": fetchm " + m.getName() + "(" + sb + ")");
             }
             // JS 请求入口：包装 Callback（响应经 callback.invoke(JSON) 回到 JS），在投递前过滤隐藏用户
             String[] entries = {"fetch", "request", "requestStreaming"};
             for (String name : entries) {
                 try {
-                    XposedBridge.hookAllMethods(fm, name, new LynxFetchCallHook());
+                    Xp.hookAllMethods(fm, name, new LynxFetchCallHook());
                 } catch (Throwable ignored) {
                 }
             }
-            XposedBridge.log(TAG + ": lynx-fetch filter hooks ok");
+            Xp.log(TAG + ": lynx-fetch filter hooks ok");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": lynx-fetch skip " + t.getClass().getSimpleName());
+            Xp.log(TAG + ": lynx-fetch skip " + t.getClass().getSimpleName());
         }
 
         // 8) LynxView 数据方法 + 文本组件类探测
@@ -3588,7 +3746,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 if (n.contains("data") || n.contains("global")
                         || n.contains("prop") || n.contains("render")
                         || n.contains("update")) {
-                    XposedBridge.log(TAG + ": lynxview-m " + m.getName());
+                    Xp.log(TAG + ": lynxview-m " + m.getName());
                 }
             }
         } catch (Throwable ignored) {
@@ -3600,9 +3758,9 @@ public class MainHook implements IXposedHookLoadPackage {
         for (String cn2 : txtCls) {
             try {
                 cl.loadClass(cn2);
-                XposedBridge.log(TAG + ": probe OK   " + cn2);
+                Xp.log(TAG + ": probe OK   " + cn2);
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": probe MISS " + cn2);
+                Xp.log(TAG + ": probe MISS " + cn2);
             }
         }
 
@@ -3612,17 +3770,17 @@ public class MainHook implements IXposedHookLoadPackage {
             for (java.lang.reflect.Method m : hs.getDeclaredMethods()) {
                 StringBuilder sb2 = new StringBuilder();
                 for (Class<?> pt : m.getParameterTypes()) sb2.append(pt.getSimpleName()).append(',');
-                XposedBridge.log(TAG + ": annie-http-m " + m.getName() + "(" + sb2 + ")");
+                Xp.log(TAG + ": annie-http-m " + m.getName() + "(" + sb2 + ")");
                 if (m.getParameterTypes().length > 0) {
                     try {
-                        XposedBridge.hookAllMethods(hs, m.getName(), new LynxFetchCallHook());
+                        Xp.hookAllMethods(hs, m.getName(), new LynxFetchCallHook());
                     } catch (Throwable ignored) {
                     }
                 }
             }
-            XposedBridge.log(TAG + ": annie-http hooks ok");
+            Xp.log(TAG + ": annie-http hooks ok");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": annie-http skip " + t.getClass().getSimpleName());
+            Xp.log(TAG + ": annie-http skip " + t.getClass().getSimpleName());
         }
 
         // 8.5) Annie HTTP 服务：AnnieX/Hunter 页面（观看历史）的网络入口，包装回调过滤用户列表
@@ -3631,33 +3789,33 @@ public class MainHook implements IXposedHookLoadPackage {
             for (java.lang.reflect.Method m : hs.getDeclaredMethods()) {
                 StringBuilder sb2 = new StringBuilder();
                 for (Class<?> pt : m.getParameterTypes()) sb2.append(pt.getSimpleName()).append(',');
-                XposedBridge.log(TAG + ": annie-http-m " + m.getName() + "(" + sb2 + ")");
+                Xp.log(TAG + ": annie-http-m " + m.getName() + "(" + sb2 + ")");
                 if (m.getParameterTypes().length > 0) {
                     try {
-                        XposedBridge.hookAllMethods(hs, m.getName(), new LynxFetchCallHook());
+                        Xp.hookAllMethods(hs, m.getName(), new LynxFetchCallHook());
                     } catch (Throwable ignored) {
                     }
                 }
             }
-            XposedBridge.log(TAG + ": annie-http hooks ok");
+            Xp.log(TAG + ": annie-http hooks ok");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": annie-http skip " + t.getClass().getSimpleName());
+            Xp.log(TAG + ": annie-http skip " + t.getClass().getSimpleName());
         }
 
         // 9) Lynx 页面渲染树隐藏：观看历史「用户」列表按配置昵称定位列表项并隐藏
         try {
-            XposedBridge.hookAllMethods(android.view.View.class, "onAttachedToWindow",
+            Xp.hookAllMethods(android.view.View.class, "onAttachedToWindow",
                     new LynxAttachHook());
-            XposedBridge.log(TAG + ": lynx-view-hide hook onAttachedToWindow");
+            Xp.log(TAG + ": lynx-view-hide hook onAttachedToWindow");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": lynx-view-hide skip " + t.getClass().getSimpleName());
+            Xp.log(TAG + ": lynx-view-hide skip " + t.getClass().getSimpleName());
         }
     }
 
     /** LynxView 附加到窗口时启动扫描轮询（Lynx 滚动不走 Java，需持续轮询） */
-    private static class LynxAttachHook extends XC_MethodHook {
+    private static class LynxAttachHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 Object v = param.thisObject;
                 if (v == null) return;
@@ -3678,7 +3836,7 @@ public class MainHook implements IXposedHookLoadPackage {
         synchronized (LYNX_SCANNED) {
             if (!LYNX_SCANNED.add(root)) return;
         }
-        XposedBridge.log(TAG + ": lynx scanner started "
+        Xp.log(TAG + ": lynx scanner started "
                 + root.getClass().getSimpleName() + "@"
                 + Integer.toHexString(System.identityHashCode(root)));
         Thread t = new Thread(new LynxPollTask(root));
@@ -3739,7 +3897,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
                 long now = System.currentTimeMillis();
                 if (hidden > 0) {
-                    XposedBridge.log(TAG + ": lynx-view-hide hidden " + hidden
+                    Xp.log(TAG + ": lynx-view-hide hidden " + hidden
                             + " item(s), tvs=" + tvs.size());
                 } else if (now - lastLynxDiag > 5000) {
                     lastLynxDiag = now;
@@ -3751,7 +3909,7 @@ public class MainHook implements IXposedHookLoadPackage {
                         if (shown++ >= 8) break;
                         sb.append('[').append(c).append(']');
                     }
-                    XposedBridge.log(TAG + ": lynx-view-texts n=" + tvs.size() + " " + sb);
+                    Xp.log(TAG + ": lynx-view-texts n=" + tvs.size() + " " + sb);
                 }
             } catch (Throwable ignored) {
             }
@@ -3797,9 +3955,9 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** 在 Lynx fetch 调用前把 Callback 参数换成过滤代理 */
-    private static class LynxFetchCallHook extends XC_MethodHook {
+    private static class LynxFetchCallHook extends Hook {
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             try {
                 if (!enabled || !visitorHidden || uids.isEmpty()) return;
                 for (int i = 0; i < param.args.length; i++) {
@@ -3820,7 +3978,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     long now = System.currentTimeMillis();
                     if (now - lastLynxDiag > 1500) {
                         lastLynxDiag = now;
-                        XposedBridge.log(TAG + ": lynx-cb wrapped arg" + i
+                        Xp.log(TAG + ": lynx-cb wrapped arg" + i
                                 + " " + ifs[0].getSimpleName());
                     }
                 }
@@ -3855,7 +4013,7 @@ public class MainHook implements IXposedHookLoadPackage {
                         int removed = pruneHiddenUsers(root);
                         if (removed > 0) {
                             args[i] = root.toString();
-                            XposedBridge.log(TAG + ": lynx-cb pruned " + removed
+                            Xp.log(TAG + ": lynx-cb pruned " + removed
                                     + " item(s) via " + method.getName());
                         }
                     }
@@ -3871,9 +4029,9 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** Lynx fetch 响应过滤：字符串参数里的用户列表 JSON 按 uid 移除隐藏对象 */
-    private static class LynxRespFilterHook extends XC_MethodHook {
+    private static class LynxRespFilterHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 if (!enabled || !visitorHidden || uids.isEmpty()) return;
                 for (int i = 0; i < param.args.length; i++) {
@@ -3891,7 +4049,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     int removed = pruneHiddenUsers(root);
                     if (removed > 0) {
                         param.args[i] = root.toString();
-                        XposedBridge.log(TAG + ": lynx-resp pruned " + removed
+                        Xp.log(TAG + ": lynx-resp pruned " + removed
                                 + " item(s) via " + param.method.getName());
                     }
                 }
@@ -3905,12 +4063,12 @@ public class MainHook implements IXposedHookLoadPackage {
         try {
             Object pathList = getFieldDeep(cl, "pathList");
             if (pathList == null) {
-                XposedBridge.log(TAG + ": cls dump: no pathList");
+                Xp.log(TAG + ": cls dump: no pathList");
                 return;
             }
             Object[] elements = (Object[]) getFieldDeep(pathList, "dexElements");
             if (elements == null) {
-                XposedBridge.log(TAG + ": cls dump: no dexElements");
+                Xp.log(TAG + ": cls dump: no dexElements");
                 return;
             }
             java.util.Set<String> hits = new java.util.TreeSet<>();
@@ -3941,12 +4099,12 @@ public class MainHook implements IXposedHookLoadPackage {
             }
             int shown = 0;
             for (String cn : hits) {
-                XposedBridge.log(TAG + ": cls " + cn);
+                Xp.log(TAG + ": cls " + cn);
                 if (++shown >= 40) break;
             }
-            XposedBridge.log(TAG + ": cls dump scanned=" + scanned + " hits=" + hits.size());
+            Xp.log(TAG + ": cls dump scanned=" + scanned + " hits=" + hits.size());
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": cls dump failed " + t);
+            Xp.log(TAG + ": cls dump failed " + t);
         }
     }
 
@@ -3967,13 +4125,13 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** okhttp Response.body() URL 诊断：只匹配访问/历史类接口时打印 URL */
-    private static class UrlDiagHook extends XC_MethodHook {
+    private static class UrlDiagHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 Object resp = param.thisObject;
-                Object req = XposedHelpers.callMethod(resp, "request");
-                Object urlObj = XposedHelpers.callMethod(req, "url");
+                Object req = Xp.callMethod(resp, "request");
+                Object urlObj = Xp.callMethod(req, "url");
                 String url = String.valueOf(urlObj);
                 String lower = url.toLowerCase();
                 if (lower.contains("history") || lower.contains("visit")
@@ -3981,7 +4139,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     long now = System.currentTimeMillis();
                     if (now - lastLynxDiag > 1200) {
                         lastLynxDiag = now;
-                        XposedBridge.log(TAG + ": http-url " + url);
+                        Xp.log(TAG + ": http-url " + url);
                     }
                 }
             } catch (Throwable ignored) {
@@ -3990,9 +4148,9 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** LynxView 数据注入诊断：节流 dump 参数特征 */
-    private static class LynxDataDiagHook extends XC_MethodHook {
+    private static class LynxDataDiagHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 // 先于节流处理：页面加载即启动扫描器
                 if ("loadTemplate".equals(param.method.getName())
@@ -4012,16 +4170,16 @@ public class MainHook implements IXposedHookLoadPackage {
                     if (s.length() > 500) s = s.substring(0, 500);
                     sb.append(s).append('|');
                 }
-                XposedBridge.log(TAG + ": lynx-data " + param.method.getName() + " -> " + sb);
+                Xp.log(TAG + ": lynx-data " + param.method.getName() + " -> " + sb);
             } catch (Throwable ignored) {
             }
         }
     }
 
     /** Lynx 列表 item 诊断：dump 节点对象特征 */
-    private static class LynxItemDiagHook extends XC_MethodHook {
+    private static class LynxItemDiagHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 long now = System.currentTimeMillis();
                 if (now - lastLynxDiag < 3000) return;
@@ -4029,18 +4187,18 @@ public class MainHook implements IXposedHookLoadPackage {
                 Object r = param.getResult();
                 String s = r == null ? "null" : r.getClass().getName() + "@"
                         + Integer.toHexString(System.identityHashCode(r));
-                XposedBridge.log(TAG + ": lynx-item getItem(" + param.args[0] + ") = " + s);
+                Xp.log(TAG + ": lynx-item getItem(" + param.args[0] + ") = " + s);
             } catch (Throwable ignored) {
             }
         }
     }
 
     /** okhttp 响应体字符串 → 过滤隐藏用户对象（仅处理像用户列表的 JSON） */
-    private static class JsonUserFilterHook extends XC_MethodHook {
+    private static class JsonUserFilterHook extends Hook {
         private long lastDiag = 0L;
 
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 if (!enabled || !visitorHidden || uids.isEmpty()) return;
                 Object r = param.getResult();
@@ -4061,12 +4219,12 @@ public class MainHook implements IXposedHookLoadPackage {
                 int removed = pruneHiddenUsers(root);
                 if (removed > 0) {
                     param.setResult(root.toString());
-                    XposedBridge.log(TAG + ": json-user-filter pruned " + removed
+                    Xp.log(TAG + ": json-user-filter pruned " + removed
                             + " item(s), len " + s.length());
                 } else if (System.currentTimeMillis() - lastDiag > 6000) {
                     lastDiag = System.currentTimeMillis();
                     String head = s.length() > 600 ? s.substring(0, 600) : s;
-                    XposedBridge.log(TAG + ": json-user-diag len=" + s.length() + " head=" + head);
+                    Xp.log(TAG + ": json-user-diag len=" + s.length() + " head=" + head);
                 }
             } catch (Throwable ignored) {
             }
@@ -4182,24 +4340,28 @@ public class MainHook implements IXposedHookLoadPackage {
         for (String cn : classNames) {
             Class<?> ad = null;
             try {
-                ad = XposedHelpers.findClass(cn, cl);
+                ad = Xp.findClass(cn, cl);
             } catch (Throwable ignored) {
             }
             if (ad == null) continue;
             // 40.8.0 LLF(List):List 自带过滤；41.3.0 LJLJJI(List):List
-            ok += hookByArity(ad, new String[]{"LJLJJI", "LLF"}, 1,
-                    new VisitorListFilter("interact-ret", -1), "interact-ret");
+            ok += hookByTable(cl, "aweme.interact.list",
+                    new VisitorListFilter("interact-ret", -1), "interact-ret", cn,
+                    new String[]{"LJLJJI", "LLF", "LLD"}, 1);
             // 40.8.0 LJLLLLLL(List) 全量；41.3.0 setData(List)/LJLLILLLL(List)
-            ok += hookByArity(ad, new String[]{"setData", "LJLLILLLL", "LJLLLLLL"}, 1,
-                    new VisitorListFilter("interact-setdata", 0), "interact-setdata");
+            ok += hookByTable(cl, "aweme.interact.set",
+                    new VisitorListFilter("interact-setdata", 0), "interact-setdata", cn,
+                    new String[]{"setData", "LJLLILLLL", "LJLLLLLL", "LLFZ"}, 1);
+            DexClassMap.recordHook("interact_list", "互动消息列表", "NotificationAdapterV2",
+                    cn, ok > 0, "x" + ok);
             // 40.8.0 LLI(List) 增量；41.3.0 无对应，保留旧名兼容
             ok += hookByArity(ad, new String[]{"LLI"}, 1,
                     new VisitorListFilter("interact-diff", 0), "interact-diff");
-            XposedBridge.log(TAG + ": interact-notice hooks installed on " + cn);
+            Xp.log(TAG + ": interact-notice hooks installed on " + cn);
             break;
         }
         if (ok == 0) {
-            XposedBridge.log(TAG + ": interact-notice NO adapter found (ok=" + ok + ")");
+            Xp.log(TAG + ": interact-notice NO adapter found (ok=" + ok + ")");
         }
     }
 
@@ -4221,9 +4383,9 @@ public class MainHook implements IXposedHookLoadPackage {
 
     /** hook 应用内私信横幅，命中隐藏联系人则拦截不显示。 */
     private static void installBannerMaskHook(ClassLoader cl) {
-        XC_MethodHook mask = new XC_MethodHook() {
+        Hook mask = new Hook() {
             @Override
-            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+            protected void beforeHookedMethod(Param param) throws Throwable {
                 try {
                     if (!notifyMaskActive()) return;
                     Object banner = param.args.length > 0 ? param.args[0] : null;
@@ -4232,16 +4394,16 @@ public class MainHook implements IXposedHookLoadPackage {
                     if (reason != null) {
                         param.setResult(null);
                         signalHiddenMessageDot("banner:" + reason);
-                        XposedBridge.log(TAG + ": banner masked (" + reason + ")");
+                        Xp.log(TAG + ": banner masked (" + reason + ")");
                     }
                 } catch (Throwable t) {
-                    XposedBridge.log(TAG + ": banner mask hook err " + t);
+                    Xp.log(TAG + ": banner mask hook err " + t);
                 }
             }
         };
         int ok = 0;
         try {
-            Class<?> mgr = XposedHelpers.findClass(
+            Class<?> mgr = Xp.findClass(
                     "com.ss.android.ugc.aweme.im.sdk.notification.immessage.ImInnerPushManagerNew", cl);
             // 41.3.0：横幅入口 LJ(BannerInfo,Function1) → LJII(BannerInfo,Function1)；
             // 旧的 LJ 现在是 LJ(List,ALambda)，误挂会拦不到横幅。按候选名 + 首参含
@@ -4253,16 +4415,16 @@ public class MainHook implements IXposedHookLoadPackage {
                     String p0 = m.getParameterTypes()[0].getName();
                     // BannerInfo 类特征：类名含 BannerInfo 或通知包，排除 List/ALambda 重载
                     if (p0.equals("java.util.List") || p0.contains("ALambda")) continue;
-                    XposedBridge.hookMethod(m, mask);
+                    Xp.hookMethod(m, mask);
                     ok++;
-                    XposedBridge.log(TAG + ": banner mask hook -> " + m.getName() + "(" + p0 + ")");
+                    Xp.log(TAG + ": banner mask hook -> " + m.getName() + "(" + p0 + ")");
                 } catch (Throwable t) {
-                    XposedBridge.log(TAG + ": banner hook one failed: " + t);
+                    Xp.log(TAG + ": banner hook one failed: " + t);
                 }
             }
-            XposedBridge.log(TAG + ": banner mask hooks installed " + ok);
+            Xp.log(TAG + ": banner mask hooks installed " + ok);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": banner mask hook install failed: " + t);
+            Xp.log(TAG + ": banner mask hook install failed: " + t);
         }
     }
 
@@ -4383,20 +4545,22 @@ public class MainHook implements IXposedHookLoadPackage {
     private static void installVisitorHook(ClassLoader cl) {
         int ok = 0;
         try {
-            Class<?> ad = XposedHelpers.findClass(
-                    "com.ss.android.ugc.aweme.interaction.profilevisitor.adapter.ProfileVisitorAdapter", cl);
+            final String PV = "com.ss.android.ugc.aweme.interaction.profilevisitor.adapter.ProfileVisitorAdapter";
             // 40.8.0: LL(List,Map,boolean) 返回 List；41.3.0: LJLILLLLZI(List,Map,boolean) 返回 List
-            ok += hookByArity(ad, new String[]{"LJLILLLLZI", "LL"}, 3,
-                    new VisitorListFilter("visitor-convert", -1), "visitor-convert");
+            ok += hookByTable(cl, "aweme.visitor.convert",
+                    new VisitorListFilter("visitor-convert", -1), "visitor-convert", PV,
+                    new String[]{"LJLILLLLZI", "LL", "LJLLLLLL"}, 3);
             // 40.8.0: LJZI(List,Map,boolean) 入参；41.3.0: LJLIIL(List,Map,boolean) 入参
-            ok += hookByArity(ad, new String[]{"LJLIIL", "LJZI"}, 3,
-                    new VisitorListFilter("visitor-arg", 0), "visitor-arg");
+            ok += hookByTable(cl, "aweme.visitor.arg",
+                    new VisitorListFilter("visitor-arg", 0), "visitor-arg", PV,
+                    new String[]{"LJLIIL", "LJZI"}, 3);
             // 最终设置数据兜底：40.8.0 LJLLI(List)；41.3.0 setData(List)/addData(List)
-            ok += hookByArity(ad, new String[]{"setData", "addData", "LJLLI"}, 1,
-                    new VisitorListFilter("visitor-setdata", 0), "visitor-setdata");
-            XposedBridge.log(TAG + ": visitor hooks installed " + ok);
+            ok += hookByTable(cl, "aweme.visitor.set",
+                    new VisitorListFilter("visitor-setdata", 0), "visitor-setdata", PV,
+                    new String[]{"setData", "addData", "LJLLI", "LJLJLJ"}, 1);
+            Xp.log(TAG + ": visitor hooks installed " + ok);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": visitor hook setup failed: " + t);
+            Xp.log(TAG + ": visitor hook setup failed: " + t);
         }
     }
 
@@ -4408,18 +4572,18 @@ public class MainHook implements IXposedHookLoadPackage {
      */
     private static void installStartActivityGuard(ClassLoader cl) {
         int ok = 0;
-        XC_MethodHook guard = new XC_MethodHook() {
+        Hook guard = new Hook() {
             private boolean tryBlock(Object intent, String method) {
                 if (!enabled || !blockEnterHidden || !tempAllows("blockEnter")
                         || uids.isEmpty() || intent == null) return false;
                 try {
-                    Bundle b = (Bundle) XposedHelpers.callMethod(intent, "getExtras");
+                    Bundle b = (Bundle) Xp.callMethod(intent, "getExtras");
                     if (b == null) return false;
                     // 诊断：仅当 Bundle 含 uid 类 key 时节流 dump（弄清主页/聊天 Intent 结构）
                     maybeDiagIntent(intent, b);
                     String hit = findHiddenUidInBundle(b);
                     if (hit != null) {
-                        XposedBridge.log(TAG + ": blocked enter via " + method + " uid=" + hit);
+                        Xp.log(TAG + ": blocked enter via " + method + " uid=" + hit);
                         return true;
                     }
                 } catch (Throwable ignored) {
@@ -4428,7 +4592,7 @@ public class MainHook implements IXposedHookLoadPackage {
             }
 
             @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
+            protected void beforeHookedMethod(Param param) {
                 Object intent = param.args.length > 0 ? param.args[0] : null;
                 if (tryBlock(intent, "startActivity")) {
                     param.setResult(null);
@@ -4436,28 +4600,28 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         };
         try {
-            Class<?> act = XposedHelpers.findClass("android.app.Activity", cl);
-            XposedHelpers.findAndHookMethod(act, "startActivity", Intent.class, guard);
+            Class<?> act = Xp.findClass("android.app.Activity", cl);
+            Xp.findAndHookMethod(act, "startActivity", Intent.class, guard);
             ok++;
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": guard startActivity hook failed: " + t);
+            Xp.log(TAG + ": guard startActivity hook failed: " + t);
         }
         try {
-            Class<?> act = XposedHelpers.findClass("android.app.Activity", cl);
-            XposedHelpers.findAndHookMethod(act, "startActivityForResult",
+            Class<?> act = Xp.findClass("android.app.Activity", cl);
+            Xp.findAndHookMethod(act, "startActivityForResult",
                     Intent.class, int.class, guard);
             ok++;
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": guard startActivityForResult hook failed: " + t);
+            Xp.log(TAG + ": guard startActivityForResult hook failed: " + t);
         }
         // ContextImpl 兜底（部分跳转从非 Activity 上下文发起）
         try {
-            Class<?> ci = XposedHelpers.findClass("android.app.ContextImpl", cl);
-            XposedHelpers.findAndHookMethod(ci, "startActivity", Intent.class, Bundle.class, guard);
+            Class<?> ci = Xp.findClass("android.app.ContextImpl", cl);
+            Xp.findAndHookMethod(ci, "startActivity", Intent.class, Bundle.class, guard);
             ok++;
         } catch (Throwable t) {
         }
-        XposedBridge.log(TAG + ": start-activity guard hooks installed " + ok);
+        Xp.log(TAG + ": start-activity guard hooks installed " + ok);
     }
 
     /**
@@ -4468,8 +4632,8 @@ public class MainHook implements IXposedHookLoadPackage {
      * 只拦截聊天/主页类 Activity，避免误伤普通页面。
      */
     private static void installActivityEnterGuard(ClassLoader cl) {
-        XC_MethodHook guard = new XC_MethodHook() {
-            private void maybeBlock(MethodHookParam param, Object intent) {
+        Hook guard = new Hook() {
+            private void maybeBlock(Param param, Object intent) {
                 if (!enabled || !blockEnterHidden || !tempAllows("blockEnter")
                         || uids.isEmpty()) return;
                 if (intent == null) return;
@@ -4487,9 +4651,9 @@ public class MainHook implements IXposedHookLoadPackage {
                     maybeDiagActivity(act, intent);
                     String hit = findHiddenUidInIntent(intent);
                     if (hit != null) {
-                        XposedBridge.log(TAG + ": blocked enter via activity " + act + " uid=" + hit);
+                        Xp.log(TAG + ": blocked enter via activity " + act + " uid=" + hit);
                         try {
-                            XposedHelpers.callMethod(param.thisObject, "finish");
+                            Xp.callMethod(param.thisObject, "finish");
                         } catch (Throwable ignored) {
                         }
                     }
@@ -4498,9 +4662,9 @@ public class MainHook implements IXposedHookLoadPackage {
             }
 
             @Override
-            protected void afterHookedMethod(MethodHookParam param) {
+            protected void afterHookedMethod(Param param) {
                 try {
-                    Object intent = XposedHelpers.callMethod(param.thisObject, "getIntent");
+                    Object intent = Xp.callMethod(param.thisObject, "getIntent");
                     if (intent != null) maybeBlock(param, intent);
                 } catch (Throwable ignored) {
                 }
@@ -4508,33 +4672,33 @@ public class MainHook implements IXposedHookLoadPackage {
         };
         int ok = 0;
         try {
-            Class<?> act = XposedHelpers.findClass("android.app.Activity", cl);
-            XposedHelpers.findAndHookMethod(act, "onCreate", Bundle.class, guard);
+            Class<?> act = Xp.findClass("android.app.Activity", cl);
+            Xp.findAndHookMethod(act, "onCreate", Bundle.class, guard);
             ok++;
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": enter guard onCreate failed: " + t);
+            Xp.log(TAG + ": enter guard onCreate failed: " + t);
         }
         try {
-            Class<?> act = XposedHelpers.findClass("android.app.Activity", cl);
-            XposedHelpers.findAndHookMethod(act, "onNewIntent", Intent.class, guard);
+            Class<?> act = Xp.findClass("android.app.Activity", cl);
+            Xp.findAndHookMethod(act, "onNewIntent", Intent.class, guard);
             ok++;
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": enter guard onNewIntent failed: " + t);
+            Xp.log(TAG + ": enter guard onNewIntent failed: " + t);
         }
-        XposedBridge.log(TAG + ": activity enter guard hooks installed " + ok);
+        Xp.log(TAG + ": activity enter guard hooks installed " + ok);
     }
 
     /** 在 Intent 的 extras + data URI 里找隐藏 uid（含子串匹配，兼容 conversation_id 形式）。 */
     private static String findHiddenUidInIntent(Object intent) {
         if (intent == null) return null;
         try {
-            Bundle b = (Bundle) XposedHelpers.callMethod(intent, "getExtras");
+            Bundle b = (Bundle) Xp.callMethod(intent, "getExtras");
             String hit = findHiddenUidInBundle(b);
             if (hit != null) return hit;
         } catch (Throwable ignored) {
         }
         try {
-            Object u = XposedHelpers.callMethod(intent, "getData");
+            Object u = Xp.callMethod(intent, "getData");
             if (u != null) {
                 String hit = containsHiddenUid(String.valueOf(u));
                 if (hit != null) return hit;
@@ -4554,7 +4718,7 @@ public class MainHook implements IXposedHookLoadPackage {
         lastActivityDiag = now;
         StringBuilder sb = new StringBuilder();
         try {
-            Bundle b = (Bundle) XposedHelpers.callMethod(intent, "getExtras");
+            Bundle b = (Bundle) Xp.callMethod(intent, "getExtras");
             if (b != null) {
                 for (String k : b.keySet()) {
                     Object v;
@@ -4577,12 +4741,12 @@ public class MainHook implements IXposedHookLoadPackage {
         }
         String data = "";
         try {
-            Object u = XposedHelpers.callMethod(intent, "getData");
+            Object u = Xp.callMethod(intent, "getData");
             if (u != null) data = String.valueOf(u);
             if (data.length() > 200) data = data.substring(0, 200) + "…";
         } catch (Throwable ignored) {
         }
-        XposedBridge.log(TAG + ": act-diag " + act + " data=" + data + " extras{" + sb + "}");
+        Xp.log(TAG + ": act-diag " + act + " data=" + data + " extras{" + sb + "}");
     }
 
     /**
@@ -4594,7 +4758,7 @@ public class MainHook implements IXposedHookLoadPackage {
         if (now - lastEnterDiag < 2500) return;
         String comp = "?";
         try {
-            Object c = XposedHelpers.callMethod(intent, "getComponent");
+            Object c = Xp.callMethod(intent, "getComponent");
             if (c != null) comp = String.valueOf(c);
         } catch (Throwable ignored) {
         }
@@ -4629,12 +4793,12 @@ public class MainHook implements IXposedHookLoadPackage {
         // data URI（IM 跳转常用 scheme）
         String data = "";
         try {
-            Object u = XposedHelpers.callMethod(intent, "getData");
+            Object u = Xp.callMethod(intent, "getData");
             if (u != null) data = String.valueOf(u);
             if (data.length() > 160) data = data.substring(0, 160) + "…";
         } catch (Throwable ignored) {
         }
-        XposedBridge.log(TAG + ": enter-diag comp=" + comp + " data=" + data
+        Xp.log(TAG + ": enter-diag comp=" + comp + " data=" + data
                 + " extras{" + sb + "}");
     }
 
@@ -4750,34 +4914,34 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private static void installAdapterSpy(ClassLoader cl) {
         try {
-            Class<?> rv = XposedHelpers.findClass("androidx.recyclerview.widget.RecyclerView", cl);
-            Class<?> adapterCls = XposedHelpers.findClass(
+            Class<?> rv = Xp.findClass("androidx.recyclerview.widget.RecyclerView", cl);
+            Class<?> adapterCls = Xp.findClass(
                     "androidx.recyclerview.widget.RecyclerView$Adapter", cl);
-            XposedHelpers.findAndHookMethod(rv, "setAdapter", adapterCls,
-                    new XC_MethodHook() {
+            Xp.findAndHookMethod(rv, "setAdapter", adapterCls,
+                    new Hook() {
                         @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
+                        protected void afterHookedMethod(Param param) {
                             try {
                                 Object a = param.args[0];
                                 if (a == null) return;
                                 String cn = a.getClass().getName();
                                 String ctxName = "?";
                                 try {
-                                    Object ctx = XposedHelpers.callMethod(param.thisObject, "getContext");
+                                    Object ctx = Xp.callMethod(param.thisObject, "getContext");
                                     if (ctx != null) ctxName = ctx.getClass().getName();
                                 } catch (Throwable ignored) {
                                 }
                                 synchronized (ADAPTER_SEEN) {
                                     if (!ADAPTER_SEEN.add(cn + "@" + ctxName)) return;
                                 }
-                                XposedBridge.log(TAG + ": setAdapter " + cn + " ctx=" + ctxName);
+                                Xp.log(TAG + ": setAdapter " + cn + " ctx=" + ctxName);
                             } catch (Throwable ignored) {
                             }
                         }
                     });
-            XposedBridge.log(TAG + ": adapter spy installed");
+            Xp.log(TAG + ": adapter spy installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": adapter spy failed: " + t);
+            Xp.log(TAG + ": adapter spy failed: " + t);
         }
     }
 
@@ -4786,33 +4950,39 @@ public class MainHook implements IXposedHookLoadPackage {
             // 41.3.0：真正把上游会话列表写入 this.B 的入口是 BaseSessionListAdapter
             // .LJLILLLLZI(List,boolean)；UI 从 LJLIIL()->setData()->BaseAdapter.x 渲染。
             // 40.8.0：同名 LLD(List,boolean)。用 hookByArity（2 参数）规避参数类型/重载问题。
-            Class<?> base = XposedHelpers.findClass(
+            Class<?> base = Xp.findClass(
                     "com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.BaseSessionListAdapter", cl);
-            int a = hookByArity(base, new String[]{"LJLILLLLZI", "LLD"}, 2, new LldHook(), "session-ld");
+            int a = hookByTable(cl, "aweme.session.ld", new LldHook(), "session-ld",
+                    "com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.BaseSessionListAdapter",
+                    new String[]{"LJLILLLLZI", "LLD", "LL"}, 2);
             // 兜底：直接过滤写入 BaseAdapter.x 的 setData/justSetData（RipsSessionListAdapter 覆写）
-            int b = hookByArity(base, new String[]{"setData", "justSetData", "LJLLLLLL"}, 1, new LjlHook(), "session-ljl");
+            int b = hookByTable(cl, "aweme.session.ljl", new LjlHook(), "session-ljl",
+                    "com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.BaseSessionListAdapter",
+                    new String[]{"setData", "justSetData", "LJLLILLLL", "LJZI"}, 1);
             try {
-                Class<?> rips = XposedHelpers.findClass(
-                        "com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.RipsSessionListAdapter", cl);
-                b += hookByArity(rips, new String[]{"setData", "justSetData"}, 1, new LjlHook(), "session-rips");
+                b += hookByTable(cl, "aweme.session.rips", new LjlHook(), "session-rips",
+                        "com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.RipsSessionListAdapter",
+                        new String[]{"setData", "justSetData", "LJLLILLLL", "LJZI"}, 1);
             } catch (Throwable ignored) {
             }
-            XposedBridge.log(TAG + ": session hooks installed " + a + "/" + b);
+            Xp.log(TAG + ": session hooks installed " + a + "/" + b);
+            DexClassMap.recordHook("session_list", "消息会话列表", "BaseSessionListAdapter",
+                    "LLD/LL/LJLLILLLL", a + b > 0, "ld=" + a + " ljl=" + b);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": session hook install failed: " + t);
+            Xp.log(TAG + ": session hook install failed: " + t);
         }
     }
 
-    private static class LldHook extends XC_MethodHook {
+    private static class LldHook extends Hook {
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             filterList(param, 0, "session");
         }
     }
 
-    private static class LjlHook extends XC_MethodHook {
+    private static class LjlHook extends Hook {
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             filterList(param, 0, "session");
         }
     }
@@ -4827,19 +4997,19 @@ public class MainHook implements IXposedHookLoadPackage {
      * 这里显式展开为 Object[]，把每个参数类作为独立 varargs 元素、回调放最后。
      */
     private static int hookFirst(Class<?> cls, String[] names, Class<?>[] params,
-                                 XC_MethodHook hook, String label) {
+                                 Hook hook, String label) {
         Object[] args = new Object[params.length + 1];
         System.arraycopy(params, 0, args, 0, params.length);
         args[params.length] = hook;
         for (String nm : names) {
             try {
-                XposedHelpers.findAndHookMethod(cls, nm, args);
-                XposedBridge.log(TAG + ": hookFirst " + label + " -> " + nm);
+                Xp.findAndHookMethod(cls, nm, args);
+                Xp.log(TAG + ": hookFirst " + label + " -> " + nm);
                 return 1;
             } catch (Throwable ignored) {
             }
         }
-        XposedBridge.log(TAG + ": hookFirst " + label + " ALL FAILED ("
+        Xp.log(TAG + ": hookFirst " + label + " ALL FAILED ("
                 + java.util.Arrays.toString(names) + ")");
         return 0;
     }
@@ -4848,28 +5018,65 @@ public class MainHook implements IXposedHookLoadPackage {
      * 版本兼容辅助 2：按方法名 + 参数个数反射匹配（不校验参数类型）。
      * 用于参数类型是短混淆类、findAndHookMethod 因 Class 不一致失败的场景。
      */
+    /**
+     * 表里的方法名优先，后面接内置的旧版候选名（去重）。
+     * 用于 findAndHookMethod 这类需要自己遍历方法名的场景。
+     */
+    static String[] namesWithDefaults(String id, String[] defaults) {
+        String[] t = HookTable.names(id, null);
+        if (t == null || t.length == 0) return defaults;
+        java.util.LinkedHashSet<String> set = new java.util.LinkedHashSet<>();
+        for (String n : t) set.add(n);
+        for (String n : defaults) set.add(n);
+        return set.toArray(new String[0]);
+    }
+
+    /**
+     * 表驱动的 hookByArity：类名 / 方法名 / 参数个数优先取自 HookTable（hookmap/*.tsv
+     * 编译而来），表里没有该 id 或类不存在时才退回内置默认值。
+     */
+    static int hookByTable(ClassLoader cl, String id, Hook hook, String label,
+                           String defaultClass, String[] defaultNames, int defaultArity) {
+        String cn = HookTable.className(id, defaultClass);
+        String[] names = HookTable.names(id, defaultNames);
+        int arity = HookTable.arity(id, defaultArity);
+        Class<?> c = null;
+        try {
+            c = Xp.findClass(cn, cl);
+        } catch (Throwable t) {
+            if (defaultClass != null && !defaultClass.equals(cn)) {
+                try { c = Xp.findClass(defaultClass, cl); } catch (Throwable ignored) {}
+            }
+        }
+        if (c == null) {
+            Xp.log(TAG + ": hookByTable missing class [" + id + "] " + cn);
+            return 0;
+        }
+        return hookByArity(c, names, arity, hook, label);
+    }
+
     private static int hookByArity(Class<?> cls, String[] names, int paramCount,
-                                   XC_MethodHook hook, String label) {
+                                   Hook hook, String label) {
         int n = 0;
         for (java.lang.reflect.Method m : cls.getDeclaredMethods()) {
             boolean nameOk = false;
             for (String nm : names) if (nm.equals(m.getName())) { nameOk = true; break; }
             if (!nameOk || m.getParameterTypes().length != paramCount) continue;
             try {
-                XposedBridge.hookMethod(m, hook);
-                XposedBridge.log(TAG + ": hookByArity " + label + " -> " + m.getName());
+                Xp.hookMethod(m, hook);
+                Xp.log(TAG + ": hookByArity " + label + " -> " + m.getName());
                 n++;
             } catch (Throwable ignored) {
             }
         }
-        if (n == 0) XposedBridge.log(TAG + ": hookByArity " + label + " NONE");
+        if (n == 0) Xp.log(TAG + ": hookByArity " + label + " NONE");
         return n;
     }
 
     /** 粉丝搜索结果过滤：过滤入参 List（40.8 LJLLLLLL / 41.3 setData）。具名类规避 D8 匿名类问题。 */
-    private static class FollowerSearchHook extends XC_MethodHook {
+    private static class FollowerSearchHook extends Hook {
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             try {
                 Object a0 = param.args.length > 0 ? param.args[0] : null;
                 if (!(a0 instanceof List)) {
@@ -4895,24 +5102,24 @@ public class MainHook implements IXposedHookLoadPackage {
                         String uu = resolveUid(it);
                         types.append("(uid=").append(uu == null ? "-" : uu).append(")");
                     }
-                    XposedBridge.log(TAG + ": fs-diag size=" + list.size()
+                    Xp.log(TAG + ": fs-diag size=" + list.size()
                             + " on=" + on + " hit=" + hit + " types=" + types);
                 }
                 if (hit > 0) {
                     param.args[0] = keep;
-                    XposedBridge.log(TAG + ": filtered " + hit
+                    Xp.log(TAG + ": filtered " + hit
                             + " item(s) [follower-search-adapter]");
                 }
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": follower-search hook error: " + t);
+                Xp.log(TAG + ": follower-search hook error: " + t);
             }
         }
     }
 
     /** 粉丝搜索状态变换（40.8 dB / 41.3 gG）：after 阶段对 state 展示 list 原地过滤。 */
-    private static class FollowerSearchStateHook extends XC_MethodHook {
+    private static class FollowerSearchStateHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             filterRelationState(param.thisObject, "follower-search-state");
         }
     }
@@ -4923,14 +5130,14 @@ public class MainHook implements IXposedHookLoadPackage {
      * onBindBasicViewHolder(holder,pos) 后按昵称压行，未命中则恢复（处理 ViewHolder 复用）。
      * 只压 View，不改数据，天然可逆、不影响其它页面。
      */
-    private static class SearchRowHideHook extends XC_MethodHook {
+    private static class SearchRowHideHook extends Hook {
         private long lastLog = 0L;
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 Object holder = param.args.length > 0 ? param.args[0] : null;
                 if (holder == null) return;
-                Object itemView = XposedHelpers.getObjectField(holder, "itemView");
+                Object itemView = Xp.getObjectField(holder, "itemView");
                 if (!(itemView instanceof android.view.View)) return;
                 android.view.View row = (android.view.View) itemView;
                 boolean hide = false;
@@ -4950,7 +5157,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     long now = System.currentTimeMillis();
                     if (now - lastLog > 1000) {
                         lastLog = now;
-                        XposedBridge.log(TAG + ": search-row hidden " + title);
+                        Xp.log(TAG + ": search-row hidden " + title);
                     }
                 } else {
                     if (lp != null && lp.height == 0) {
@@ -4969,7 +5176,7 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** 通用列表 + 关注/粉丝/分享 的统一过滤。 */
-    private static class GenericListHook extends XC_MethodHook {
+    private static class GenericListHook extends Hook {
         private final String label;
         private final int argIdx;
 
@@ -4983,15 +5190,133 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             filterList(param, argIdx, label);
         }
+    }
+
+    /** 失败后挂起、等 Context 就绪再跑一次的安装器 */
+    interface DeferredTask {
+        boolean run(ClassLoader cl);
+    }
+
+    private static final java.util.List<DeferredTask> DEFERRED = new java.util.ArrayList<>();
+    private static volatile boolean deferredRetried;
+
+    private static final DeferredTask SEARCH_STATE_TASK = new DeferredTask() {
+        @Override
+        public boolean run(ClassLoader cl) {
+            return installSearchStateHooks(cl);
+        }
+    };
+
+    /**
+     * 搜索状态层：X.0p04.LJ(String, List, X.0ozx) —— 搜索结果/默认页"更多聊天"数据。
+     * 41.3.0 起类名变成 X.0Zmq / X.0Zn0，41.0.0 是 X.0V8X / X.0V8c。
+     *
+     * 关键：handleLoadPackage 阶段还没有 Context，DyPaths 读不到外部目录里的
+     * dexmap，resolve() 只能返回硬编码兜底 —— 那条兜底在 41.0.0 上是错的类名。
+     * 所以失败要留个重试入口，等 Application.attach 之后再装一次。
+     */
+    private static boolean installSearchStateHooks(ClassLoader cl) {
+        String srcName = DexClassMap.resolve("im_search_source", "X.0p04");
+        String loadName = DexClassMap.resolve("load_state", "X.0ozx");
+        // 候选：dexmap 优先，其次已知真实名（41.0.0 / 41.3.0 各一套），最后老兜底
+        String[] srcCands = uniqNames(srcName, "X.0V8X", "X.0Zmq", "X.0p04");
+        Class<?> state = null;
+        java.lang.reflect.Method method = null;
+        String usedName = srcName;
+        for (String n : srcCands) {
+            try {
+                Class<?> c = Xp.findClass(n, cl);
+                java.lang.reflect.Method mm = findSearchStateMethod(c);
+                if (mm == null) continue;      // 类在但没 LJ/3，换下一个候选
+                state = c;
+                method = mm;
+                usedName = n;
+                break;
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            if (state == null) throw new ClassNotFoundException(joinNames(srcCands));
+            java.lang.reflect.Method m = method;
+            if (m == null) throw new NoSuchMethodException(usedName + "#LJ/3");
+            int listIdx = listArgIndex(m);
+            Xp.hookMethod(m, new GenericListHook("search-state", listIdx < 0 ? 1 : listIdx));
+            Xp.log(TAG + ": search-state hook installed (" + usedName + "#"
+                    + m.getName() + "/" + m.getParameterTypes().length + ")");
+            DexClassMap.recordHook("im_search_source", "IM 搜索源",
+                    "X.0p04", usedName, true, m.getName() + "(" + signName(m) + ")");
+            DexClassMap.recordHook("load_state", "加载状态模型",
+                    "X.0ozx", loadName, true, "LJ 第" + (listIdx + 1) + "参数");
+            return true;
+        } catch (Throwable t) {
+            DexClassMap.recordHook("im_search_source", "IM 搜索源",
+                    "X.0p04", usedName, false, t.getClass().getSimpleName());
+            DexClassMap.recordHook("load_state", "加载状态模型",
+                    "X.0ozx", loadName, false, t.getClass().getSimpleName());
+            Xp.log(TAG + ": search-state hook failed: " + t);
+            return false;
+        }
+    }
+
+    /** 只认方法名 LJ（3 参）；找不到就返回 null。**不按结构猜方法** ——
+     *  在混淆类上瞎猜会挂到高频方法，直接白屏整个宿主。 */
+    private static java.lang.reflect.Method findSearchStateMethod(Class<?> c) {
+        if (c == null) return null;
+        for (Class<?> k = c; k != null && k != Object.class; k = k.getSuperclass()) {
+            java.lang.reflect.Method[] ms;
+            try { ms = k.getDeclaredMethods(); } catch (Throwable t) { continue; }
+            for (java.lang.reflect.Method m : ms) {
+                if (!"LJ".equals(m.getName())) continue;
+                if (m.getParameterTypes().length != 3) continue;
+                return m;
+            }
+        }
+        return null;
+    }
+
+    /** List 参数所在下标，没有返回 -1 */
+    private static int listArgIndex(java.lang.reflect.Method m) {
+        Class<?>[] p = m.getParameterTypes();
+        for (int i = 0; i < p.length; i++) {
+            if (java.util.List.class.isAssignableFrom(p[i])) return i;
+        }
+        return -1;
+    }
+
+    /** 参数类型简名，只用于日志 */
+    private static String signName(java.lang.reflect.Method m) {
+        StringBuilder sb = new StringBuilder();
+        for (Class<?> p : m.getParameterTypes()) {
+            if (sb.length() > 0) sb.append(',');
+            String n = p.getName();
+            int i = n.lastIndexOf('.');
+            sb.append(i < 0 ? n : n.substring(i + 1));
+        }
+        return sb.toString();
+    }
+
+    private static String[] uniqNames(String first, String... more) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (first != null && first.length() > 0) out.add(first);
+        for (String s : more) {
+            if (s != null && s.length() > 0 && !out.contains(s)) out.add(s);
+        }
+        return out.toArray(new String[0]);
+    }
+
+    private static String joinNames(String[] a) {
+        StringBuilder sb = new StringBuilder();
+        for (String s : a) { if (sb.length() > 0) sb.append('/'); sb.append(s); }
+        return sb.toString();
     }
 
     private static void installGenericHooks(ClassLoader cl) {
         // 1) 通用列表适配器（搜索结果等）
         try {
-            Class<?> base = XposedHelpers.findClass(
+            Class<?> base = Xp.findClass(
                     "com.ss.android.ugc.aweme.common.adapter.BaseAdapter", cl);
             // 40.8.0: LJLLI/LJLLLLLL/LJLZ/LJZ；41.3.0: setData/setDataAfterLoadMore/setDataAfterLoadLatest
             String[] methods = {"setData", "setDataAfterLoadMore", "setDataAfterLoadLatest",
@@ -4999,15 +5324,15 @@ public class MainHook implements IXposedHookLoadPackage {
             int ok = 0;
             for (String m : methods) {
                 try {
-                    XposedHelpers.findAndHookMethod(base, m, List.class,
+                    Xp.findAndHookMethod(base, m, List.class,
                             new GenericListHook("base-adapter:" + m));
                     ok++;
                 } catch (Throwable t) {
                 }
             }
-            XposedBridge.log(TAG + ": BaseAdapter hooks installed " + ok + "/" + methods.length);
+            Xp.log(TAG + ": BaseAdapter hooks installed " + ok + "/" + methods.length);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": BaseAdapter hook failed: " + t);
+            Xp.log(TAG + ": BaseAdapter hook failed: " + t);
         }
 
         // 1a) 【v6.7 搜索源头】粉丝/关注页搜索的最上游数据源：
@@ -5021,9 +5346,9 @@ public class MainHook implements IXposedHookLoadPackage {
         // 不硬编码混淆参数类 X.EnumC239010no；改为反射遍历方法按名字+参数个数 hook，
         // 避免类未加载/混淆名变化导致 hook 失败。
         try {
-            final XC_MethodHook lsHook = new XC_MethodHook() {
+            final Hook lsHook = new Hook() {
                 @Override
-                protected void afterHookedMethod(MethodHookParam param) {
+                protected void afterHookedMethod(Param param) {
                     try {
                         boolean on = enabled && !uids.isEmpty()
                                 && isFeatureOn(featureOf("follower-localsearch"));
@@ -5045,7 +5370,7 @@ public class MainHook implements IXposedHookLoadPackage {
                             // 全量 dump 第一个元素的字段：类型+字段名=值，定位 uid/昵称藏在哪
                             StringBuilder dump = new StringBuilder();
                             if (!list.isEmpty()) dumpObjectFields(list.get(0), dump, 0);
-                            XposedBridge.log(TAG + ": localsearch-diag ["
+                            Xp.log(TAG + ": localsearch-diag ["
                                     + (param.thisObject == null ? "?" : param.thisObject.getClass().getSimpleName())
                                     + "] kw=" + kw + " size=" + list.size() + " hit=" + hit
                                     + " type0=" + t0 + " uid0=" + u0
@@ -5054,11 +5379,11 @@ public class MainHook implements IXposedHookLoadPackage {
                         }
                         if (hit > 0) {
                             param.setResult(keep);
-                            XposedBridge.log(TAG + ": filtered " + hit
+                            Xp.log(TAG + ": filtered " + hit
                                     + " item(s) [follower-localsearch]");
                         }
                     } catch (Throwable t) {
-                        XposedBridge.log(TAG + ": localsearch hook error: " + t);
+                        Xp.log(TAG + ": localsearch hook error: " + t);
                     }
                 }
             };
@@ -5069,31 +5394,31 @@ public class MainHook implements IXposedHookLoadPackage {
             int lsOk = 0;
             for (String cn : lsClasses) {
                 try {
-                    Class<?> impl = XposedHelpers.findClass(cn, cl);
+                    Class<?> impl = Xp.findClass(cn, cl);
                     for (java.lang.reflect.Method m : impl.getDeclaredMethods()) {
                         // 40.8.0 LJIIIZ(String,scene):List；41.3.0 该方法改名为 LJIIIIZZ
                         // （LJIIIZ 被占用为 0 参 void）。按候选名 + 2 参数 + 返回 List 匹配。
                         boolean nameOk = "LJIIIZ".equals(m.getName()) || "LJIIIIZZ".equals(m.getName());
                         if (!nameOk || m.getParameterTypes().length != 2) continue;
                         if (!List.class.isAssignableFrom(m.getReturnType())) continue;
-                        XposedBridge.hookMethod(m, lsHook);
+                        Xp.hookMethod(m, lsHook);
                         lsOk++;
-                        XposedBridge.log(TAG + ": localsearch hook -> " + cn + "." + m.getName());
+                        Xp.log(TAG + ": localsearch hook -> " + cn + "." + m.getName());
                     }
                 } catch (Throwable t) {
-                    XposedBridge.log(TAG + ": localsearch hook failed [" + cn + "]: " + t);
+                    Xp.log(TAG + ": localsearch hook failed [" + cn + "]: " + t);
                 }
             }
-            XposedBridge.log(TAG + ": follower-localsearch hooks installed " + lsOk);
+            Xp.log(TAG + ": follower-localsearch hooks installed " + lsOk);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": follower-localsearch setup failed: " + t);
+            Xp.log(TAG + ": follower-localsearch setup failed: " + t);
         }
 
         // 1b) 粉丝页搜索结果：FollowerSearchAdapter.LJLLLLLL(List<C241410oC>)
         // 数据来自 LocalBasicUserService.LJIIIZ(关键词)，经该 adapter 设置，不经 dB/KA。
         // 元素 C241410oC 带 uid 字段，isHidden 按 uid 命中。归 relation 开关。
         try {
-            Class<?> searchAd = XposedHelpers.findClass(
+            Class<?> searchAd = Xp.findClass(
                     "com.ss.android.ugc.aweme.following.ui.adapter.FollowerSearchAdapter", cl);
             // 40.8.0 LJLLLLLL(List)；41.3.0 setData(List)。另有 LJLIIL(List):List（转换返回）。
             hookByArity(searchAd, new String[]{"setData", "LJLLLLLL"}, 1,
@@ -5101,9 +5426,9 @@ public class MainHook implements IXposedHookLoadPackage {
             // 行级兜底：数据源元素混淆多变、uid 取不到时，按渲染出的昵称压行。
             int rowOk = hookByArity(searchAd, new String[]{"onBindBasicViewHolder"}, 2,
                     new SearchRowHideHook(), "follower-search-row");
-            XposedBridge.log(TAG + ": follower-search adapter hook installed row=" + rowOk);
+            Xp.log(TAG + ": follower-search adapter hook installed row=" + rowOk);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": follower-search adapter hook failed: " + t);
+            Xp.log(TAG + ": follower-search adapter hook failed: " + t);
         }
 
         // 1b-2) 关注 / 共同关注搜索 adapter 行级兜底（与粉丝搜索同链路）
@@ -5116,17 +5441,17 @@ public class MainHook implements IXposedHookLoadPackage {
         int searchRowOk = 0;
         for (String cn : searchAdapters) {
             try {
-                Class<?> ad = XposedHelpers.findClass(cn, cl);
+                Class<?> ad = Xp.findClass(cn, cl);
                 searchRowOk += hookByArity(ad, new String[]{"onBindBasicViewHolder"}, 2,
                         new SearchRowHideHook(), "search-row:" + cn);
             } catch (Throwable t) {
             }
         }
-        XposedBridge.log(TAG + ": search row hooks installed " + searchRowOk);
+        Xp.log(TAG + ": search row hooks installed " + searchRowOk);
 
         // 2) 关注列表（FollowingRelationViewModel 子类的 HA）
         try {
-            Class<?> folIt = XposedHelpers.findClass(
+            Class<?> folIt = Xp.findClass(
                     "com.ss.android.ugc.aweme.following.model.FollowingItemList", cl);
             String[] vms = {
                     "com.ss.android.ugc.aweme.following.ui.viewmodel.SelfFollowingRelationViewModel",
@@ -5135,24 +5460,25 @@ public class MainHook implements IXposedHookLoadPackage {
             int ok = 0;
             for (String cn : vms) {
                 try {
-                    Class<?> vm = XposedHelpers.findClass(cn, cl);
+                    Class<?> vm = Xp.findClass(cn, cl);
                     // 40.8.0 HA；41.3.0 MF(List,FollowingItemList,boolean)，按参数个数反射
-                    ok += hookByArity(vm, new String[]{"MF", "HA"}, 3,
-                            new GenericListHook("following"), "following-" + cn);
+                    ok += hookByTable(cl, "aweme.relation.following",
+                            new GenericListHook("following"), "following-" + cn, cn,
+                            new String[]{"MF", "HA", "LD"}, 3);
                 } catch (Throwable t) {
-                    XposedBridge.log(TAG + ": " + cn + " HA failed: " + t);
+                    Xp.log(TAG + ": " + cn + " HA failed: " + t);
                 }
             }
-            XposedBridge.log(TAG + ": following HA hooks installed " + ok + "/2");
+            Xp.log(TAG + ": following HA hooks installed " + ok + "/2");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": following hooks failed: " + t);
+            Xp.log(TAG + ": following hooks failed: " + t);
         }
 
         // 3) 粉丝列表（FollowerRelationViewModel 子类的列表方法）
         // 40.8.0 = KA(List,X.10js,boolean)；41.3.0 = OF(List,X.1P7u,boolean)
         String jsName = DexClassMap.resolve("search_result_model", "X.1P7u");
         try {
-            Class<?> js = XposedHelpers.findClass(jsName, cl);
+            Class<?> js = Xp.findClass(jsName, cl);
             String[] vms = {
                     "com.ss.android.ugc.aweme.following.ui.viewmodel.SelfFollowerRelationViewModel",
                     "com.ss.android.ugc.aweme.following.ui.viewmodel.OtherFollowerRelationViewModel",
@@ -5160,46 +5486,60 @@ public class MainHook implements IXposedHookLoadPackage {
             int ok = 0;
             for (String cn : vms) {
                 try {
-                    Class<?> vm = XposedHelpers.findClass(cn, cl);
+                    Class<?> vm = Xp.findClass(cn, cl);
                     // 按方法名+3参数反射 hook（规避短混淆参数类 Class 不一致）
-                    ok += hookByArity(vm, new String[]{"OF", "KA"}, 3,
-                            new GenericListHook("follower"), "follower-" + cn);
+                    ok += hookByTable(cl, "aweme.relation.follower",
+                            new GenericListHook("follower"), "follower-" + cn, cn,
+                            new String[]{"OF", "KA", "ND"}, 3);
                 } catch (Throwable t) {
                 }
             }
-            XposedBridge.log(TAG + ": follower list hooks installed " + ok + "/2");
+            Xp.log(TAG + ": follower list hooks installed " + ok + "/2");
             DexClassMap.recordHook("search_result_model", "搜索结果模型(KA参数)",
                     "X.10js", jsName, ok > 0, "list(List," + jsName + ",boolean) x" + ok + "/2");
         } catch (Throwable t) {
             DexClassMap.recordHook("search_result_model", "搜索结果模型(KA参数)",
                     "X.10js", jsName, false, t.getClass().getSimpleName());
-            XposedBridge.log(TAG + ": follower hooks failed: " + t);
+            Xp.log(TAG + ": follower hooks failed: " + t);
         }
 
         // 3b) 粉丝/关注页「搜索」：走 LiveData state 本地变换，绕过列表加载。
         // 40.8.0 dB(Function1)+TA()；41.3.0 gG(Function1)+XF()（dB/TA 已删除）。
         // hook 父类该方法，after 阶段对最终 state 的展示 list 原地过滤。
         try {
-            Class<?> baseVm = XposedHelpers.findClass(
+            Class<?> baseVm = Xp.findClass(
                     "com.ss.android.ugc.aweme.following.ui.viewmodel.FollowerRelationViewModel", cl);
             hookByArity(baseVm, new String[]{"gG", "dB"}, 1,
                     new FollowerSearchStateHook(), "follower-search-state");
-            XposedBridge.log(TAG + ": follower-search state hook installed");
+            Xp.log(TAG + ": follower-search state hook installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": follower-search state hook failed: " + t);
+            Xp.log(TAG + ": follower-search state hook failed: " + t);
         }
 
         // 4) 分享面板联系人
         try {
-            Class<?> vm = XposedHelpers.findClass(
+            Class<?> vm = Xp.findClass(
                     "com.ss.android.ugc.aweme.im.share.IMSharePanelViewModel", cl);
             // 40.8.0 IA(List)；41.3.0 NF(List)——NF 内部 clear+addAll 到 LiveData 的 list，
             // 过滤其入参即可。hookByArity(1) 规避参数类型匹配问题。
-            hookByArity(vm, new String[]{"NF", "IA"}, 1,
-                    new GenericListHook("share"), "share-list");
-            XposedBridge.log(TAG + ": share hook installed");
+            int sh = hookByTable(cl, "aweme.share.vm", new GenericListHook("share"), "share-list",
+                    "com.ss.android.ugc.aweme.im.share.IMSharePanelViewModel",
+                    new String[]{"NF", "IA", "MD"}, 1);
+            DexClassMap.recordHook("share_panel", "分享面板联系人", "IMSharePanelViewModel",
+                    "IA/NF/MD", sh > 0, "x" + sh);
+            // 41.0.0：SharePanelViewModel.I8/Mz(List,Z)、LIZLLL(List) 是另一条写入路径
+            try {
+                final String SPV =
+                        "com.ss.android.ugc.aweme.im.sdk.share.panel.viewmodel.SharePanelViewModel";
+                hookByTable(cl, "aweme.share.spv2", new GenericListHook("share", 0), "share-spv2",
+                        SPV, new String[]{"I8", "Mz"}, 2);
+                hookByTable(cl, "aweme.share.spv1", new GenericListHook("share", 0), "share-spv1",
+                        SPV, new String[]{"LIZLLL"}, 1);
+            } catch (Throwable ignored) {
+            }
+            Xp.log(TAG + ": share hook installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": share hook failed: " + t);
+            Xp.log(TAG + ": share hook failed: " + t);
         }
 
         // 5) 分享面板头像横条（视频分享页 / 直播间长按分享）
@@ -5211,7 +5551,7 @@ public class MainHook implements IXposedHookLoadPackage {
             int ok2 = 0;
             for (String cn : headAdapters) {
                 try {
-                    Class<?> ad = XposedHelpers.findClass(cn, cl);
+                    Class<?> ad = Xp.findClass(cn, cl);
                     // 40.8.0 LJLLLLLL(List,boolean)；41.3.0 getData():List（Lazy 里的 list）
                     int h = hookByArity(ad, new String[]{"LJLLLLLL"}, 2,
                             new GenericListHook("share-head"), "share-head-arg");
@@ -5221,169 +5561,158 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                     ok2++;
                 } catch (Throwable t) {
-                    XposedBridge.log(TAG + ": " + cn + " head failed: " + t);
+                    Xp.log(TAG + ": " + cn + " head failed: " + t);
                 }
             }
-            XposedBridge.log(TAG + ": share-head hooks installed " + ok2 + "/2");
+            Xp.log(TAG + ": share-head hooks installed " + ok2 + "/2");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": share-head hooks failed: " + t);
+            Xp.log(TAG + ": share-head hooks failed: " + t);
         }
 
-        // 7) 搜索状态层：X.0p04.LJ(String, List, X.0ozx) —— 搜索结果/默认页"更多聊天"数据
-        // 41.3.0: X.0Zmq.LJ(String,List,X.0Zn0)，方法名 LJ 未变，仅类名变
-        String srcName = DexClassMap.resolve("im_search_source", "X.0Zmq");
-        String loadName = DexClassMap.resolve("load_state", "X.0Zn0");
-        try {
-            Class<?> state = XposedHelpers.findClass(srcName, cl);
-            Class<?> ozx = XposedHelpers.findClass(loadName, cl);
-            XposedHelpers.findAndHookMethod(state, "LJ",
-                    String.class, List.class, ozx, new GenericListHook("search-state", 1));
-            XposedBridge.log(TAG + ": search-state hook installed");
-            DexClassMap.recordHook("im_search_source", "IM 搜索源",
-                    "X.0p04", srcName, true, "LJ(String,List," + loadName + ")");
-            DexClassMap.recordHook("load_state", "加载状态模型",
-                    "X.0ozx", loadName, true, "LJ 第3参数");
-        } catch (Throwable t) {
-            DexClassMap.recordHook("im_search_source", "IM 搜索源",
-                    "X.0p04", srcName, false, t.getClass().getSimpleName());
-            DexClassMap.recordHook("load_state", "加载状态模型",
-                    "X.0ozx", loadName, false, t.getClass().getSimpleName());
-            XposedBridge.log(TAG + ": search-state hook failed: " + t);
+        // 7) 搜索状态层 —— 需要 Context 之后才能读到 dexmap，失败则挂到重试队列
+        if (!installSearchStateHooks(cl)) {
+            synchronized (DEFERRED) { DEFERRED.add(SEARCH_STATE_TASK); }
         }
 
         // 9) 分享面板联系人列表（RecyclerView 版，视频分享页/直播间分享）
         try {
-            Class<?> listAdapter = XposedHelpers.findClass(
+            Class<?> listAdapter = Xp.findClass(
                     "com.ss.android.ugc.aweme.im.share.sharelist.IMShareContactsListAdapter", cl);
             // 40.8.0 LLD(List)；41.3.0 LJLLLL(List)/LJLJJI(List)/LLIILZL(List)
-            hookByArity(listAdapter, new String[]{"LJLLLL", "LJLJJI", "LLIILZL", "LLD"}, 1,
-                    new GenericListHook("share-list"), "share-list");
-            XposedBridge.log(TAG + ": share-list hooks installed");
+            hookByTable(cl, "aweme.share.list", new GenericListHook("share-list"), "share-list",
+                    "com.ss.android.ugc.aweme.im.share.sharelist.IMShareContactsListAdapter",
+                    new String[]{"LJLLLL", "LJLJJI", "LLIILZL", "LLD", "LLF", "LLILLL"}, 1);
+            Xp.log(TAG + ": share-list hooks installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": share-list hook failed: " + t);
+            Xp.log(TAG + ": share-list hook failed: " + t);
         }
 
         // 10) 分享面板 ViewModel：EA() 直接返回联系人列表给 UI
         try {
-            Class<?> vm2 = XposedHelpers.findClass(
+            Class<?> vm2 = Xp.findClass(
                     "com.ss.android.ugc.aweme.im.share.IMSharePanelViewModel", cl);
             // 40.8.0 EA():List；41.3.0 IF():List——返回的是 LiveData 里的同一份 List 实例，
             // UI/其它调用方持有原引用，setResult 无效，必须 mutate 原地删除。
-            hookByArity(vm2, new String[]{"IF", "EA"}, 0,
-                    new ReturnListFilter("share-vm-IF", true), "share-vm-list");
-            XposedBridge.log(TAG + ": share-vm list hook installed");
+            hookByTable(cl, "aweme.share.vm.list",
+                    new ReturnListFilter("share-vm-IF", true), "share-vm-list",
+                    "com.ss.android.ugc.aweme.im.share.IMSharePanelViewModel",
+                    new String[]{"IF", "EA", "JD"}, 0);
+            Xp.log(TAG + ": share-vm list hook installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": share-vm EA hook failed: " + t);
+            Xp.log(TAG + ": share-vm EA hook failed: " + t);
         }
 
         // 11) IM Picker 选人面板（直播间长按分享等）：PickerAdapter.LLD(List, Map)
         try {
-            Class<?> picker = XposedHelpers.findClass(
+            Class<?> picker = Xp.findClass(
                     "com.ss.android.ugc.aweme.im.picker.rips.list.content.PickerAdapter", cl);
             // 40.8.0 LLD(List,Map)；41.3.0 LJLJI(List,Map)
-            hookByArity(picker, new String[]{"LJLJI", "LLD"}, 2,
-                    new GenericListHook("picker"), "picker");
-            XposedBridge.log(TAG + ": picker hook installed");
+            hookByTable(cl, "aweme.picker", new GenericListHook("picker"), "picker",
+                    "com.ss.android.ugc.aweme.im.picker.rips.list.content.PickerAdapter",
+                    new String[]{"LJLJI", "LLD", "LL"}, 2);
+            Xp.log(TAG + ": picker hook installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": picker hook failed: " + t);
+            Xp.log(TAG + ": picker hook failed: " + t);
         }
 
         // 12) 信息流长按面板（masklayer2.OptionsDialogV2，含直播间长按分享联系人行）
         try {
-            Class<?> od = XposedHelpers.findClass(
+            Class<?> od = Xp.findClass(
                     "com.ss.android.ugc.aweme.feed.ui.masklayer2.OptionsDialogV2", cl);
             // 40.8.0 LJLLLLLL(List)；41.3.0 LJLL(List)/LJLLL(List)/LL(List)
             // 一起看邀请面板的联系人行也走这里，过滤入参 list。
             hookByArity(od, new String[]{"LJLL", "LJLLL", "LL", "LJLLLLLL"}, 1,
                     new GenericListHook("mask-list"), "mask-list");
-            XposedBridge.log(TAG + ": mask hooks installed");
+            Xp.log(TAG + ": mask hooks installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": mask hooks failed: " + t);
+            Xp.log(TAG + ": mask hooks failed: " + t);
         }
 
         // 13) 互关页（mate.matelist）：MateListDataVM + MateListSimpleSortVM
         try {
-            Class<?> vm3 = XposedHelpers.findClass(
+            Class<?> vm3 = Xp.findClass(
                     "com.ss.android.ugc.aweme.mate.matelist.list.MateListDataVM", cl);
             // 40.8.0 MA(String,List,Continuation)；41.3.0 QF(String,List,Continuation)
-            hookByArity(vm3, new String[]{"QF", "MA"}, 3,
-                    new GenericListHook("mate", 1), "mate-load");
+            hookByTable(cl, "aweme.mate.load", new GenericListHook("mate", 1), "mate-load",
+                    "com.ss.android.ugc.aweme.mate.matelist.list.MateListDataVM",
+                    new String[]{"QF", "MA", "OD"}, 3);
             // 40.8.0 HA()/IA()；41.3.0 MF()/NF()（均无参返回 List）。
             // MF() 返回 EzList 内部同一个 List 实例，UI 持有原引用 → setResult 无效，
             // 必须 mutate=true 原地删除（这正是一直 "filtered" 却"能看到"的根因）。
-            for (String m : new String[]{"MF", "NF", "HA", "IA"}) {
+            for (String m : new String[]{"MF", "NF", "HA", "IA", "LD", "MD"}) {
                 hookByArity(vm3, new String[]{m}, 0,
                         new ReturnListFilter("mate-" + m, true), "mate-" + m);
             }
-            XposedBridge.log(TAG + ": mate hooks installed");
+            Xp.log(TAG + ": mate hooks installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": mate hooks failed: " + t);
+            Xp.log(TAG + ": mate hooks failed: " + t);
         }
 
         // 13b) 互关页排序分组：40.8.0 HA(List,String,Map,X.07WK)；41.3.0 MF(List,String,Map,X.06CG)
         String wkName = DexClassMap.resolve("user_comparable", "X.06CG");
         try {
-            Class<?> sortVm = XposedHelpers.findClass(
+            Class<?> sortVm = Xp.findClass(
                     "com.ss.android.ugc.aweme.mate.matelist.list.simplesort.MateListSimpleSortVM", cl);
             // 40.8.0 HA(List,String,Map,X.07WK)；41.3.0 MF(List,String,Map,X.06CG)
             // 第4参数短混淆类名会变，用 hookByArity(4) 规避。
             hookByArity(sortVm, new String[]{"MF", "HA"}, 4,
                     new GenericListHook("mate-sort", 0), "mate-sort");
-            XposedBridge.log(TAG + ": mate-sort hook installed");
+            Xp.log(TAG + ": mate-sort hook installed");
             DexClassMap.recordHook("user_comparable", "用户排序比较器",
                     "X.07WK", wkName, true, "HA(List,String,Map," + wkName + ")");
         } catch (Throwable t) {
             DexClassMap.recordHook("user_comparable", "用户排序比较器",
                     "X.07WK", wkName, false, t.getClass().getSimpleName());
-            XposedBridge.log(TAG + ": mate-sort hook failed: " + t);
+            Xp.log(TAG + ": mate-sort hook failed: " + t);
         }
 
         // 24e) 数据层采集：RawFamiliarFriendsViewModel.UA/ZA(List) 直接记录整份好友列表
         try {
-            Class<?> vm = XposedHelpers.findClass(
+            Class<?> vm = Xp.findClass(
                     "com.ss.android.ugc.aweme.friends.viewmodel.RawFamiliarFriendsViewModel", cl);
-            XC_MethodHook rec = new ViewModelListRecordHook();
+            Hook rec = new ViewModelListRecordHook();
             // 40.8.0 UA/ZA(List)；41.3.0 XF/aG(List)
-            for (String m : new String[]{"XF", "aG", "UA", "ZA"}) {
+            for (String m : namesWithDefaults("aweme.familiar.record",
+                    new String[]{"XF", "aG", "UA", "ZA", "YD", "aE"})) {
                 try {
-                    XposedHelpers.findAndHookMethod(vm, m, List.class, rec);
+                    Xp.findAndHookMethod(vm, m, List.class, rec);
                 } catch (Throwable ignored) {
                 }
             }
-            XposedBridge.log(TAG + ": familiar-vm record hook installed");
+            Xp.log(TAG + ": familiar-vm record hook installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": familiar-vm record hook failed: " + t);
+            Xp.log(TAG + ": familiar-vm record hook failed: " + t);
         }
 
         // 24j) 关系全量采集：RelationFetchManager.LJIILJJIL(J, RelationFetchResponse)
         //      服务端关系同步的投递点，App 启动/IM 登录即触发，一次拿到全量好友
         try {
-            Class<?> fm = XposedHelpers.findClass(
+            Class<?> fm = Xp.findClass(
                     "com.ss.android.ugc.aweme.im.sdk.relations.core.fetch.RelationFetchManager", cl);
-            Class<?> resp = XposedHelpers.findClass(
+            Class<?> resp = Xp.findClass(
                     "com.ss.android.ugc.aweme.im.sdk.relations.core.fetch.model.RelationFetchResponse", cl);
             // 40.8.0 LJIILJJIL(J,resp)；41.3.0 LJIILL(J,resp)（2 参数、第2参数短混淆类）
             hookByArity(fm, new String[]{"LJIILL", "LJIILJJIL"}, 2,
                     new RelationFetchHook(), "relation-fetch");
-            XposedBridge.log(TAG + ": relation-fetch record hook installed");
+            Xp.log(TAG + ": relation-fetch record hook installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": relation-fetch record hook failed: " + t);
+            Xp.log(TAG + ": relation-fetch record hook failed: " + t);
         }
 
         // 24i) 好友/朋友页适配器数据提交：RawFamiliarFriendsAdapter
         // 40.8.0 LJLLLLLL(List)；41.3.0 setData(List)——这是写入 BaseAdapter.x 的真正入口，
         // 必须过滤入参才能隐藏朋友列表里的联系人（旧代码只挂采集 hook，从不过滤）。
         try {
-            Class<?> ad = XposedHelpers.findClass(
+            Class<?> ad = Xp.findClass(
                     "com.ss.android.ugc.aweme.friends.adapter.RawFamiliarFriendsAdapter", cl);
             hookByArity(ad, new String[]{"setData", "LJLLLLLL"}, 1,
                     new GenericListHook("friend-list"), "friend-list-filter");
             // 采集 hook 保留（昵称反查仍需要）
             hookByArity(ad, new String[]{"setData", "LJLLLLLL"}, 1,
                     new ViewModelListRecordHook(), "familiar-adapter-record");
-            XposedBridge.log(TAG + ": familiar-adapter filter+record hooks installed");
+            Xp.log(TAG + ": familiar-adapter filter+record hooks installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": familiar-adapter hook failed: " + t);
+            Xp.log(TAG + ": familiar-adapter hook failed: " + t);
         }
 
         // 24h) 好友/互关页观察者直达采集
@@ -5391,7 +5720,7 @@ public class MainHook implements IXposedHookLoadPackage {
         // 41.3.0: 改为 RawFamiliarFriendsFragment / MateUserActiveManager 的 lifecycle Observer。
         try {
             Class<?> obj = Object.class;
-            XC_MethodHook rec = new ObserverChangedHook();
+            Hook rec = new ObserverChangedHook();
             String[][] targets = {
                     {"com.ss.android.ugc.aweme.friends.ui.RawFamiliarFriendsFragment$sam$androidx_lifecycle_Observer$0", "onChanged"},
                     {"com.ss.android.ugc.aweme.mate.matelist.data.MateUserActiveManager$sam$androidx_lifecycle_Observer$0", "onChanged"},
@@ -5401,19 +5730,19 @@ public class MainHook implements IXposedHookLoadPackage {
             int ok = 0;
             for (String[] t : targets) {
                 try {
-                    XposedHelpers.findAndHookMethod(t[0], cl, t[1], obj, rec);
+                    Xp.findAndHookMethod(t[0], cl, t[1], obj, rec);
                     ok++;
                 } catch (Throwable ignored) {
                 }
             }
-            XposedBridge.log(TAG + ": observer-record hooks installed " + ok + "/" + targets.length);
+            Xp.log(TAG + ": observer-record hooks installed " + ok + "/" + targets.length);
             DexClassMap.recordHook("static:observer", "观察者采集(静态)",
                     "X.10bM/N/O,10aV/W/X,10G2", "sam observers", ok > 0,
                     "onChanged x" + ok + "/" + targets.length);
         } catch (Throwable t) {
             DexClassMap.recordHook("static:observer", "观察者采集(静态)",
                     "X.10bM/N/O,10aV/W/X,10G2", "sam observers", false, t.getClass().getSimpleName());
-            XposedBridge.log(TAG + ": observer-record hooks failed: " + t);
+            Xp.log(TAG + ": observer-record hooks failed: " + t);
         }
 
         // 24g) 订阅代理采集：包装 NextLiveData 的 Observer 与 friendlist VM 的 Function1
@@ -5421,11 +5750,11 @@ public class MainHook implements IXposedHookLoadPackage {
             WrapCallbackHook w1 = new WrapCallbackHook(1);
             WrapCallbackHook w0 = new WrapCallbackHook(0);
             try {
-                Class<?> nld = XposedHelpers.findClass(
+                Class<?> nld = Xp.findClass(
                         "com.ss.android.ugc.aweme.arch.widgets.base.NextLiveData", cl);
                 for (String m : new String[]{"observe", "LIZ"}) {
                     try {
-                        XposedHelpers.findAndHookMethod(nld, m,
+                        Xp.findAndHookMethod(nld, m,
                                 Class.forName("androidx.lifecycle.LifecycleOwner", false, cl),
                                 Class.forName("androidx.lifecycle.Observer", false, cl), w1);
                     } catch (Throwable ignored) {
@@ -5433,7 +5762,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
                 for (String m : new String[]{"observeForever", "LIZIZ"}) {
                     try {
-                        XposedHelpers.findAndHookMethod(nld, m,
+                        Xp.findAndHookMethod(nld, m,
                                 Class.forName("androidx.lifecycle.Observer", false, cl), w0);
                     } catch (Throwable ignored) {
                     }
@@ -5441,108 +5770,111 @@ public class MainHook implements IXposedHookLoadPackage {
             } catch (Throwable ignored) {
             }
             try {
-                Class<?> vm = XposedHelpers.findClass(
+                Class<?> vm = Xp.findClass(
                         "com.ss.android.ugc.aweme.friends.friendlist.RawFriendListViewModel", cl);
                 for (String m : new String[]{"CA", "EA"}) {
                     try {
-                        XposedHelpers.findAndHookMethod(vm, m,
+                        Xp.findAndHookMethod(vm, m,
                                 Class.forName("kotlin.jvm.functions.Function1", false, cl), w0);
                     } catch (Throwable ignored) {
                     }
                 }
             } catch (Throwable ignored) {
             }
-            XposedBridge.log(TAG + ": callback-wrap hooks installed");
+            Xp.log(TAG + ": callback-wrap hooks installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": callback-wrap hooks failed: " + t);
+            Xp.log(TAG + ": callback-wrap hooks failed: " + t);
         }
 
         // 24f) LiveData 全局采集：setValue/postValue 携带的 User / List<User>
         //      注意 NextLiveData 重写了这两个方法，基类 hook 拦不到，需分别挂
         try {
-            XC_MethodHook rec = new LiveDataRecordHook();
+            Hook rec = new LiveDataRecordHook();
             try {
-                Class<?> ld = XposedHelpers.findClass("androidx.lifecycle.LiveData", cl);
+                Class<?> ld = Xp.findClass("androidx.lifecycle.LiveData", cl);
                 try {
-                    XposedHelpers.findAndHookMethod(ld, "setValue", Object.class, rec);
+                    Xp.findAndHookMethod(ld, "setValue", Object.class, rec);
                 } catch (Throwable ignored) {
                 }
                 try {
-                    XposedHelpers.findAndHookMethod(ld, "postValue", Object.class, rec);
+                    Xp.findAndHookMethod(ld, "postValue", Object.class, rec);
                 } catch (Throwable ignored) {
                 }
             } catch (Throwable ignored) {
             }
             try {
-                Class<?> nld = XposedHelpers.findClass(
+                Class<?> nld = Xp.findClass(
                         "com.ss.android.ugc.aweme.arch.widgets.base.NextLiveData", cl);
-                XC_MethodHook nrec = new LiveDataRecordHook("next");
+                Hook nrec = new LiveDataRecordHook("next");
                 try {
-                    XposedHelpers.findAndHookMethod(nld, "setValue", Object.class, nrec);
+                    Xp.findAndHookMethod(nld, "setValue", Object.class, nrec);
                 } catch (Throwable ignored) {
                 }
                 try {
-                    XposedHelpers.findAndHookMethod(nld, "postValue", Object.class, nrec);
+                    Xp.findAndHookMethod(nld, "postValue", Object.class, nrec);
                 } catch (Throwable ignored) {
                 }
             } catch (Throwable ignored) {
             }
-            XposedBridge.log(TAG + ": livedata record hook installed");
+            Xp.log(TAG + ": livedata record hook installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": livedata record hook failed: " + t);
+            Xp.log(TAG + ": livedata record hook failed: " + t);
         }
 
         // 24d) 互关/关注分组适配器：getItemCount 时读取其内部完整列表
         try {
-            Class<?> fla = XposedHelpers.findClass(
+            Class<?> fla = Xp.findClass(
                     "com.ss.android.ugc.aweme.following.ui.adapter.FollowerListGroupAdapter", cl);
-            XposedHelpers.findAndHookMethod(fla, "getItemCount", new AdapterListRecordHook());
-            XposedBridge.log(TAG + ": follower-adapter record hook installed");
+            Xp.findAndHookMethod(fla, "getItemCount", new AdapterListRecordHook());
+            Xp.log(TAG + ": follower-adapter record hook installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": follower-adapter record hook failed: " + t);
+            Xp.log(TAG + ": follower-adapter record hook failed: " + t);
         }
 
         // 24c) EzList 数据层：首次绑定时遍历全部条目采集（互关等列表）
         try {
-            Class<?> ez = XposedHelpers.findClass(
+            Class<?> ez = Xp.findClass(
                     "com.bytedance.ies.ezlist.adapter.EzListAdapter", cl);
-            XposedHelpers.findAndHookMethod(ez, "getItem", int.class, new EzRecordHook());
-            XposedBridge.log(TAG + ": ezlist-record hook installed");
+            Xp.findAndHookMethod(ez, "getItem", int.class, new EzRecordHook());
+            Xp.log(TAG + ": ezlist-record hook installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": ezlist-record hook failed: " + t);
+            Xp.log(TAG + ": ezlist-record hook failed: " + t);
         }
 
         // 24b) 互关页数据层：40.8.0 G3(item,int,List)；41.3.0 B3(06Eu,int,List)
         try {
-            Class<?> holder = XposedHelpers.findClass(
+            Class<?> holder = Xp.findClass(
                     "com.ss.android.ugc.aweme.mate.matelist.list.ui.holder.MateListItemHolder", cl);
-            int n = hookByArity(holder, new String[]{"B3", "G3"}, 3,
-                    new RecordListHook(0, 2), "mate-record");
+            int n = hookByTable(cl, "aweme.mate.record", new RecordListHook(0, 2), "mate-record",
+                    "com.ss.android.ugc.aweme.mate.matelist.list.ui.holder.MateListItemHolder",
+                    new String[]{"B3", "G3", "K3"}, 3);
             hookByArity(holder, new String[]{"onBind"}, 3,
                     new RecordListHook(0, 2), "mate-record-onbind");
-            XposedBridge.log(TAG + ": mate-record hook installed " + n);
+            Xp.log(TAG + ": mate-record hook installed " + n);
             DexClassMap.recordHook("static:07WO", "互关记录项(静态)",
-                    "X.07WO", "B3/G3", n > 0, "B3/G3(item,int,List) x" + n);
+                    "X.07WO", "B3/G3/K3", n > 0, "B3/G3/K3(item,int,List) x" + n);
         } catch (Throwable t) {
             DexClassMap.recordHook("static:07WO", "互关记录项(静态)",
                     "X.07WO", "B3/G3", false, t.getClass().getSimpleName());
-            XposedBridge.log(TAG + ": mate-record hook failed: " + t);
+            Xp.log(TAG + ": mate-record hook failed: " + t);
         }
 
         // 14) 互关列表行（friends.friendlist.RawFriendListItemViewHolder）
         // 41.3.0：L3/E3/I3 → B3/G3/H3/N3(User,String) 与 E3/F3(User)。
         // 用 hookByArity 按 arity 匹配，HideCellHook 从 args[0] 取 User。
         try {
-            Class<?> holder = XposedHelpers.findClass(
+            Class<?> holder = Xp.findClass(
                     "com.ss.android.ugc.aweme.friends.friendlist.RawFriendListItemViewHolder", cl);
             int ok = 0;
-            ok += hookByArity(holder, new String[]{"B3", "G3", "H3", "N3"}, 2,
-                    new HideCellHook("relation", "friend-row"), "friend-row-2");
+            ok += hookByTable(cl, "aweme.friend.row",
+                    new HideCellHook("relation", "friend-row"), "friend-row-2",
+                    "com.ss.android.ugc.aweme.friends.friendlist.RawFriendListItemViewHolder",
+                    new String[]{"B3", "G3", "H3", "N3"}, 2);
             ok += hookByArity(holder, new String[]{"E3", "F3"}, 1,
                     new HideCellHook("relation", "friend-row"), "friend-row-1");
-            XposedBridge.log(TAG + ": friend-row hooks installed " + ok);
+            Xp.log(TAG + ": friend-row hooks installed " + ok);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": friend-row hooks failed: " + t);
+            Xp.log(TAG + ": friend-row hooks failed: " + t);
         }
 
         // 15) 消息页顶部"在线好友"头像条（message2.onlinelist_refactor.DiffListAdapter）
@@ -5550,15 +5882,15 @@ public class MainHook implements IXposedHookLoadPackage {
         // 那一栏容器整体 GONE。受独立开关 topbar 控制。onAttachedToRecyclerView 是拿到 rv 的
         // 最可靠入口；rv.post 延迟到布局完成后定位栏容器。
         try {
-            Class<?> ad = XposedHelpers.findClass(
+            Class<?> ad = Xp.findClass(
                     "com.ss.android.ugc.aweme.message2.onlinelist_refactor.DiffListAdapter", cl);
-            Class<?> rvCls = XposedHelpers.findClass(
+            Class<?> rvCls = Xp.findClass(
                     "androidx.recyclerview.widget.RecyclerView", cl);
             try {
-                XposedHelpers.findAndHookMethod(ad, "onAttachedToRecyclerView", rvCls,
-                        new XC_MethodHook() {
+                Xp.findAndHookMethod(ad, "onAttachedToRecyclerView", rvCls,
+                        new Hook() {
                             @Override
-                            protected void afterHookedMethod(MethodHookParam param) {
+                            protected void afterHookedMethod(Param param) {
                                 try {
                                     Object rvObj = param.args.length > 0 ? param.args[0] : null;
                                     if (!(rvObj instanceof android.view.View)) return;
@@ -5567,78 +5899,108 @@ public class MainHook implements IXposedHookLoadPackage {
                                 }
                             }
                         });
-                XposedBridge.log(TAG + ": topbar attach hook installed");
+                Xp.log(TAG + ": topbar attach hook installed");
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": topbar attach hook failed: " + t);
+                Xp.log(TAG + ": topbar attach hook failed: " + t);
             }
-            XposedBridge.log(TAG + ": online-list hook installed");
+            Xp.log(TAG + ": online-list hook installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": online-list hook failed: " + t);
+            Xp.log(TAG + ": online-list hook failed: " + t);
         }
 
         // 24) 一起看邀请面板：真实绑定入口 D3(int,item,prev)，按 uid 精准折叠（好友池方案）
         //     链路：CallingInviteFriendAdapterV2.onBindBasicViewHolder → getItem(i)=IMContact/IMMember
         //           → CallingInviteFriendViewHolderV2.D3(i, item, prev)。在 D3 之前折叠，零闪烁。
         try {
-            Class<?> vh5 = XposedHelpers.findClass(
+            Class<?> vh5 = Xp.findClass(
                     "com.ss.android.ugc.aweme.im.sdk.group.viewholder.CallingInviteFriendViewHolderV2", cl);
             // 41.3.0：D3 → A3(int,Object,Object)，item 仍在 args[1]。
             int n5 = hookByArity(vh5, new String[]{"A3", "D3"}, 3,
                     new InviteD3HideHook(), "invite-d3");
-            XposedBridge.log(TAG + ": invite D3 uid-hide hook installed " + n5);
+            Xp.log(TAG + ": invite D3 uid-hide hook installed " + n5);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": invite D3 uid-hide hook failed: " + t);
+            Xp.log(TAG + ": invite D3 uid-hide hook failed: " + t);
         }
         // 24a) 「邀请一起看」联系人列表：IMShareContactsListAdapter.onBindViewHolder 按 uid 精准折叠
         //      （一起看面板的真实适配器，取代早先误判的 CallingInviteFriendAdapterV2）
         try {
-            Class<?> ad = XposedHelpers.findClass(
+            Class<?> ad = Xp.findClass(
                     "com.ss.android.ugc.aweme.im.share.sharelist.IMShareContactsListAdapter", cl);
-            Class<?> rvVh = XposedHelpers.findClass(
+            Class<?> rvVh = Xp.findClass(
                     "androidx.recyclerview.widget.RecyclerView$ViewHolder", cl);
-            Class<?> payload = XposedHelpers.findClass("java.util.List", cl);
+            Class<?> payload = Xp.findClass("java.util.List", cl);
             InviteBindHook ibh = new InviteBindHook();
             try {
-                XposedHelpers.findAndHookMethod(ad, "onBindViewHolder", rvVh, int.class, ibh);
+                Xp.findAndHookMethod(ad, "onBindViewHolder", rvVh, int.class, ibh);
             } catch (Throwable ignored) {
             }
             try {
-                XposedHelpers.findAndHookMethod(ad, "onBindViewHolder",
+                Xp.findAndHookMethod(ad, "onBindViewHolder",
                         rvVh, int.class, payload, ibh);
             } catch (Throwable ignored) {
             }
-            XposedBridge.log(TAG + ": invite-sharelist uid-hide hook installed");
+            Xp.log(TAG + ": invite-sharelist uid-hide hook installed");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": invite-sharelist uid-hide hook failed: " + t);
+            Xp.log(TAG + ": invite-sharelist uid-hide hook failed: " + t);
         }
 
         // 24b) 兜底：其他选择面板用基类 E3(IMContact,String)（保留原逻辑，按 uid 判断）
         try {
-            Class<?> vh5b = XposedHelpers.findClass(
+            Class<?> vh5b = Xp.findClass(
                     "com.ss.android.ugc.aweme.im.sdk.relations.viewholder.BaseSelectViewHolder", cl);
             // 41.3.0：E3(IMContact,String) → B3(IMContact,String)，contact 在 args[0]。
             int n5b = hookByArity(vh5b, new String[]{"B3", "E3"}, 2,
                     new HideCellHook("share", "select-cell"), "select-vh");
-            XposedBridge.log(TAG + ": select-vh hook installed " + n5b);
+            Xp.log(TAG + ": select-vh hook installed " + n5b);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": select-vh hook failed: " + t);
+            Xp.log(TAG + ": select-vh hook failed: " + t);
+        }
+
+        // 26) 一起看 / 多选邀请面板（41.0.0 的 FamiliarInvitePanelV2 底部弹层）：
+        //     直接挂 AbsSelectableViewHolder.I3(LX/1VgQ;)V —— 子类 ContactViewHolder 的第一行就是 super.I3()，
+        //     所以挂父类能捕获所有行；绑定完成后 this.i 已是 IMContact。
+        try {
+            Class<?> mvCls = Xp.findClassIfExists(
+                    "com.ss.android.ugc.aweme.invite.multiselect.AbsSelectableViewHolder", cl);
+            if (mvCls == null) {
+                Xp.log(TAG + ": multiselect class MISSING (host renamed)");
+            } else {
+                int n26 = Xp.hookAllMethods(mvCls, "I3", new SelectableBindHideHook());
+                Xp.log(TAG + ": multiselect I3 hook installed " + n26);
+            }
+        } catch (Throwable t) {
+            Xp.log(TAG + ": multiselect I3 hook failed: " + t);
+        }
+
+        // 25) 好友列表统一按 uid 隐藏（一起看邀请面板 / 互动消息 / 朋友申请）
+        //     不依赖抖音的 ViewHolder 类名（那套名字随版本变），直接挂在 androidx 的
+        //     RecyclerView$Recycler#tryGetViewHolderForPositionByDeadline 上：绑定完成后
+        //     用 adapter.getItem(pos) 拿真实好友对象，按 uid 判定，命中才折叠。绝不按文本猜。
+        try {
+            Class<?> recyclerCls = Xp.findClass(
+                    "androidx.recyclerview.widget.RecyclerView$Recycler", cl);
+            int n25 = Xp.hookAllMethods(recyclerCls,
+                    "tryGetViewHolderForPositionByDeadline", new RecyclerRowUidHideHook());
+            Xp.log(TAG + ": recycler uid-hide hook installed " + n25);
+        } catch (Throwable t) {
+            Xp.log(TAG + ": recycler uid-hide hook failed: " + t);
         }
 
         // 23) 分享面板 ViewModel 数据源（SharePanelViewModel）：rx/v8/LIZLLL/LJ
         try {
-            Class<?> vm5 = XposedHelpers.findClass(
+            Class<?> vm5 = Xp.findClass(
                     "com.ss.android.ugc.aweme.im.sdk.share.panel.viewmodel.SharePanelViewModel", cl);
             int ok5 = 0;
             for (String m : new String[]{"rx", "v8"}) {
                 try {
-                    XposedHelpers.findAndHookMethod(vm5, m,
+                    Xp.findAndHookMethod(vm5, m,
                             List.class, boolean.class, new GenericListHook("shvm-" + m));
                     ok5++;
                 } catch (Throwable ignored) {
                 }
             }
             try {
-                XposedHelpers.findAndHookMethod(vm5, "LIZLLL", List.class,
+                Xp.findAndHookMethod(vm5, "LIZLLL", List.class,
                         new GenericListHook("shvm-LIZLLL"));
                 ok5++;
             } catch (Throwable ignored) {
@@ -5647,22 +6009,22 @@ public class MainHook implements IXposedHookLoadPackage {
                 // v6.7：改为非 mutate——LJ 是上游持久数据源，mutate 原地删除会污染，
                 // 关闭 share 开关后该 list 不再刷新时隐藏项无法恢复（头像不显示的根因）。
                 // 非 mutate 只替换返回值，不触碰原始 list，天然可逆。
-                XposedHelpers.findAndHookMethod(vm5, "LJ", new ReturnListFilter("shvm-LJ"));
+                Xp.findAndHookMethod(vm5, "LJ", new ReturnListFilter("shvm-LJ"));
                 ok5++;
             } catch (Throwable ignored) {
             }
-            XposedBridge.log(TAG + ": share-vm hooks installed " + ok5 + "/4");
+            Xp.log(TAG + ": share-vm hooks installed " + ok5 + "/4");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": share-vm hooks failed: " + t);
+            Xp.log(TAG + ": share-vm hooks failed: " + t);
         }
 
         // v6.9：旧的文本清扫 hook（22 setText / 21 rv-layout / 20 dialog-scrub /
         // 19 invite-scrub）已全部移除。所有入口统一走 uid 精准识别，不再按昵称/文本隐藏。
         // 18) 分享列表勾选行（IMShareContactViewHolder）：E3(IMContact) / N3(IMContact,Z,Z)
         try {
-            Class<?> vh4 = XposedHelpers.findClass(
+            Class<?> vh4 = Xp.findClass(
                     "com.ss.android.ugc.aweme.im.share.sharelist.viewholder.IMShareContactViewHolder", cl);
-            Class<?> c4 = XposedHelpers.findClass(
+            Class<?> c4 = Xp.findClass(
                     "com.ss.android.ugc.aweme.im.service.model.IMContact", cl);
             int ok4 = 0;
             // 41.3.0：E3(IMContact)→B3/N3(IMContact)，N3(IMContact,Z,Z)→J3(IMContact,Z,Z)。
@@ -5671,50 +6033,50 @@ public class MainHook implements IXposedHookLoadPackage {
                     new HideByArgHook(0), "share-contact-1");
             ok4 += hookByArity(vh4, new String[]{"J3"}, 3,
                     new HideByArgHook(0), "share-contact-3");
-            XposedBridge.log(TAG + ": share-contact-vh hooks installed " + ok4);
+            Xp.log(TAG + ": share-contact-vh hooks installed " + ok4);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": share-contact-vh hooks failed: " + t);
+            Xp.log(TAG + ": share-contact-vh hooks failed: " + t);
         }
 
         // 17) 分享列表单元格通用绑定（一起看邀请面板等）：IMShareBaseViewHolder.D3(int,String,String,Z,IMContact)
         try {
-            Class<?> vh3 = XposedHelpers.findClass(
+            Class<?> vh3 = Xp.findClass(
                     "com.ss.android.ugc.aweme.im.share.sharelist.viewholder.IMShareBaseViewHolder", cl);
             // 41.3.0：D3 → A3(int,String,String,boolean,IMContact)，contact 仍在 args[4]。
             int n3 = hookByArity(vh3, new String[]{"A3", "D3"}, 5,
                     new HideByArgHook(4), "share-vh");
-            XposedBridge.log(TAG + ": share-vh hook installed " + n3);
+            Xp.log(TAG + ": share-vh hook installed " + n3);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": share-vh hook failed: " + t);
+            Xp.log(TAG + ": share-vh hook failed: " + t);
         }
 
         // 16) 一起看/分享面板「最近分享」行（share.panel.viewholder.SharePanelRecentShareViewHolder）
         try {
-            Class<?> vh2 = XposedHelpers.findClass(
+            Class<?> vh2 = Xp.findClass(
                     "com.ss.android.ugc.aweme.im.sdk.share.panel.viewholder.SharePanelRecentShareViewHolder", cl);
             // 41.3.0：D3(IMContact) → A3(IMContact)，contact 在 args[0]。
             int n2 = hookByArity(vh2, new String[]{"A3", "D3"}, 1,
                     new HideCellHook("share", "recent-share"), "recent-share");
-            XposedBridge.log(TAG + ": recent-share hook installed " + n2);
+            Xp.log(TAG + ": recent-share hook installed " + n2);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": recent-share hook failed: " + t);
+            Xp.log(TAG + ": recent-share hook failed: " + t);
         }
 
         // 8) 分享面板（kiwi 框架）：联系人单元格渲染时折叠被隐藏联系人
         try {
-            Class<?> holder = XposedHelpers.findClass(
+            Class<?> holder = Xp.findClass(
                     "com.ss.android.ugc.aweme.im.sdk.share.panel.IMBaseViewHolder", cl);
             // 41.3.0：E3(IMContact,String) → B3(IMContact,String)，contact 在 args[0]。
             int n8 = hookByArity(holder, new String[]{"B3", "E3"}, 2,
                     new HideCellHook("share", "share-cell"), "share-cell");
-            XposedBridge.log(TAG + ": share-cell hook installed " + n8);
+            Xp.log(TAG + ": share-cell hook installed " + n8);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": share-cell hook failed: " + t);
+            Xp.log(TAG + ": share-cell hook failed: " + t);
         }
     }
 
     /** 对返回 List 的方法做返回值过滤（如 ViewModel.getData()）。 */
-    private static class ReturnListFilter extends XC_MethodHook {
+    private static class ReturnListFilter extends Hook {
         private final String label;
         private final boolean mutate;
 
@@ -5729,7 +6091,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
         @SuppressWarnings("unchecked")
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 Object r = param.getResult();
                 if (!(r instanceof List)) return;
@@ -5774,12 +6136,12 @@ public class MainHook implements IXposedHookLoadPackage {
                     if (drop.isEmpty()) return;
                     param.setResult(keep);
                 }
-                XposedBridge.log(TAG + ": filtered " + drop.size() + " item(s) [" + label
+                Xp.log(TAG + ": filtered " + drop.size() + " item(s) [" + label
                         + (mutate ? "-mut" : "")
                         + " by " + (param.thisObject == null ? "?"
                         : param.thisObject.getClass().getName()) + "]");
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": return filter error [" + label + "]: " + t);
+                Xp.log(TAG + ": return filter error [" + label + "]: " + t);
             }
         }
 
@@ -5791,9 +6153,9 @@ public class MainHook implements IXposedHookLoadPackage {
             try {
                 list.clear();
                 list.addAll(backup);
-                XposedBridge.log(TAG + ": restored " + backup.size() + " item(s) [" + label + "-mut]");
+                Xp.log(TAG + ": restored " + backup.size() + " item(s) [" + label + "-mut]");
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": restore error [" + label + "]: " + t);
+                Xp.log(TAG + ": restore error [" + label + "]: " + t);
             }
         }
     }
@@ -5803,7 +6165,7 @@ public class MainHook implements IXposedHookLoadPackage {
      * 非 mutate，直接 setResult / 替换 args，天然可逆（开关关闭时 hook 直接 return 不改动）。
      * 元素按 uid 判定（ProfileVisitorStruct 继承 User，resolveUid 能识别 getUid）。
      */
-    private static class VisitorListFilter extends XC_MethodHook {
+    private static class VisitorListFilter extends Hook {
         private final String label;
         private final int argIdx;   // >=0 入参，<0 返回值
 
@@ -5833,12 +6195,12 @@ public class MainHook implements IXposedHookLoadPackage {
                 else keep.add(item);
             }
             if (hit == 0) return null;
-            XposedBridge.log(TAG + ": filtered " + hit + " item(s) [" + label + "]");
+            Xp.log(TAG + ": filtered " + hit + " item(s) [" + label + "]");
             return keep;
         }
 
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             if (argIdx < 0) return;
             try {
                 if (!on() || !featureOn() || param.args.length <= argIdx) return;
@@ -5847,12 +6209,12 @@ public class MainHook implements IXposedHookLoadPackage {
                 List<Object> keep = filter((List<?>) a);
                 if (keep != null) param.args[argIdx] = keep;
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": visitor arg filter error [" + label + "]: " + t);
+                Xp.log(TAG + ": visitor arg filter error [" + label + "]: " + t);
             }
         }
 
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             if (argIdx >= 0) return;
             try {
                 if (!on() || !featureOn()) return;
@@ -5861,7 +6223,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 List<Object> keep = filter((List<?>) r);
                 if (keep != null) param.setResult(keep);
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": visitor return filter error [" + label + "]: " + t);
+                Xp.log(TAG + ": visitor return filter error [" + label + "]: " + t);
             }
         }
     }
@@ -5892,10 +6254,10 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
             }
             if (restored > 0) {
-                XposedBridge.log(TAG + ": clearAllMutatedBackups restored " + restored + " list(s)");
+                Xp.log(TAG + ": clearAllMutatedBackups restored " + restored + " list(s)");
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": clearAllMutatedBackups error: " + t);
+            Xp.log(TAG + ": clearAllMutatedBackups error: " + t);
         }
     }
 
@@ -5981,7 +6343,7 @@ public class MainHook implements IXposedHookLoadPackage {
                         cur = p instanceof android.view.View ? (android.view.View) p : null;
                         if (cur != null) chain.append("<-");
                     }
-                    XposedBridge.log(TAG + ": topbar hidden rv, chain=" + chain);
+                    Xp.log(TAG + ": topbar hidden rv, chain=" + chain);
                 }
                 rv.setVisibility(android.view.View.GONE);
                 android.view.ViewGroup.LayoutParams lp = rv.getLayoutParams();
@@ -5991,21 +6353,21 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": applyTopBarVisibility error: " + t);
+            Xp.log(TAG + ": applyTopBarVisibility error: " + t);
         }
     }
 
     /** 适配器内部列表采集（反射字段 b） */
-    private static class AdapterListRecordHook extends XC_MethodHook {
+    private static class AdapterListRecordHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 synchronized (EZ_SEEN) {
                     if (!EZ_SEEN.add(param.thisObject)) return;
                 }
                 Object l;
                 try {
-                    l = XposedHelpers.getObjectField(param.thisObject, "b");
+                    l = Xp.getObjectField(param.thisObject, "b");
                 } catch (Throwable t) {
                     return;
                 }
@@ -6019,7 +6381,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 synchronized (FRIENDS) {
                     after = FRIENDS.size();
                 }
-                XposedBridge.log(TAG + ": adapter-list size=" + ((java.util.List<?>) l).size()
+                Xp.log(TAG + ": adapter-list size=" + ((java.util.List<?>) l).size()
                         + " friends " + before + "->" + after);
             } catch (Throwable ignored) {
             }
@@ -6027,9 +6389,9 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** EzList：首次访问时遍历全部条目采集 */
-    private static class EzRecordHook extends XC_MethodHook {
+    private static class EzRecordHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 Object item = param.getResult();
                 recordFriend(item);
@@ -6038,7 +6400,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
                 int n;
                 try {
-                    n = (Integer) XposedHelpers.callMethod(param.thisObject, "getDataSize");
+                    n = (Integer) Xp.callMethod(param.thisObject, "getDataSize");
                 } catch (Throwable t) {
                     return;
                 }
@@ -6048,7 +6410,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
                 for (int i = 0; i < n && i < 3000; i++) {
                     try {
-                        recordFriend(XposedHelpers.callMethod(param.thisObject, "getItem", i));
+                        recordFriend(Xp.callMethod(param.thisObject, "getItem", i));
                     } catch (Throwable ignored) {
                     }
                 }
@@ -6056,7 +6418,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 synchronized (FRIENDS) {
                     after = FRIENDS.size();
                 }
-                XposedBridge.log(TAG + ": ezlist bulk size=" + n + " friends " + before
+                Xp.log(TAG + ": ezlist bulk size=" + n + " friends " + before
                         + "->" + after);
             } catch (Throwable ignored) {
             }
@@ -6068,7 +6430,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     new java.util.WeakHashMap<Object, Boolean>());
 
     /** 从绑定参数里的整份列表采集好友（数据层，不依赖可见行）。 */
-    private static class RecordListHook extends XC_MethodHook {
+    private static class RecordListHook extends Hook {
         private final int itemIdx;
         private final int listIdx;
 
@@ -6078,7 +6440,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             try {
                 int before;
                 synchronized (FRIENDS) {
@@ -6096,14 +6458,14 @@ public class MainHook implements IXposedHookLoadPackage {
                     after = FRIENDS.size();
                 }
                 if (after > before) {
-                    XposedBridge.log(TAG + ": friends now " + after);
+                    Xp.log(TAG + ": friends now " + after);
                 }
             } catch (Throwable ignored) {
             }
         }
     }
 
-    /** item 在指定参数位、holder 是 thisObject 时：命中则折叠该 cell。 */    private static class HideByArgHook extends XC_MethodHook {
+    /** item 在指定参数位、holder 是 thisObject 时：命中则折叠该 cell。 */    private static class HideByArgHook extends Hook {
         private final int itemIdx;
 
         HideByArgHook(int itemIdx) {
@@ -6111,7 +6473,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 Object item = param.args.length > itemIdx ? param.args[itemIdx] : null;
                 collapseRowByUid(param.thisObject, item, "share-vh");
@@ -6126,9 +6488,9 @@ public class MainHook implements IXposedHookLoadPackage {
      * 无闪烁、且每次绑定都先恢复，彻底解决 RecyclerView 复用误伤。
      * 依赖功能开关 "invite"。
      */
-    private static class InviteD3HideHook extends XC_MethodHook {
+    private static class InviteD3HideHook extends Hook {
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             try {
                 Object holder = param.thisObject;
                 Object v = safeField(holder, "itemView");
@@ -6157,7 +6519,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     view.getLayoutParams().height = 0;
                     view.setLayoutParams(view.getLayoutParams());
                 }
-                XposedBridge.log(TAG + ": invite row hidden [uid]=" + uid);
+                Xp.log(TAG + ": invite row hidden [uid]=" + uid);
             } catch (Throwable ignored) {
             }
         }
@@ -6168,9 +6530,9 @@ public class MainHook implements IXposedHookLoadPackage {
      * 从 adapter.getData().get(position) 拿真实 IMContact，避免视图文本匹配。
      * 每次绑定先恢复，解决复用误伤。
      */
-    private static class InviteBindHook extends XC_MethodHook {
+    private static class InviteBindHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 // v6.8 修复：此 adapter(IMShareContactsListAdapter) 同时服务「分享面板」与
                 // 「一起看邀请面板」。数据层 share-list-getData 用 share 开关，cell 层也必须用
@@ -6189,7 +6551,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
                 Object item = null;
                 try {
-                    Object data = XposedHelpers.callMethod(param.thisObject, "getData");
+                    Object data = Xp.callMethod(param.thisObject, "getData");
                     if (data instanceof java.util.List) {
                         java.util.List<?> l = (java.util.List<?>) data;
                         if (pos < l.size()) item = l.get(pos);
@@ -6212,9 +6574,277 @@ public class MainHook implements IXposedHookLoadPackage {
                     view.getLayoutParams().height = 0;
                     view.setLayoutParams(view.getLayoutParams());
                 }
-                XposedBridge.log(TAG + ": invite row hidden [uid]=" + uid);
+                Xp.log(TAG + ": invite row hidden [uid]=" + uid);
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    /**
+     * 好友列表统一隐藏：挂在 androidx RecyclerView 的内部绑定点上，与抖音的 ViewHolder 类名无关。
+     * 绑定完成后从 adapter.getItem(pos) 取真实对象（IMContact / IMMember / IMUser / 申请项），
+     * 按 uid 判定是否属于「已隐藏好友」，命中才折叠整行。每次复用先恢复，杜绝滚动误伤。
+     */
+    private static class RecyclerRowUidHideHook extends Hook {
+        @Override
+        protected void afterHookedMethod(Param param) {
+            try {
+                if (!enabled || uids.isEmpty()) return;
+                Object holder = param.getResult();
+                if (holder == null) return;
+                Object v = safeField(holder, "itemView");
+                if (!(v instanceof android.view.View)) return;
+                android.view.View view = (android.view.View) v;
+
+                int pos = param.args.length > 0 && param.args[0] instanceof Integer
+                        ? ((Integer) param.args[0]).intValue() : -1;
+                if (pos < 0) return;
+
+                Object rv = safeField(param.thisObject, "mRecyclerView");
+                Object adapter = rv == null ? null : Xp.callMethod(rv, "getAdapter");
+                if (adapter == null) return;
+
+                String page = activityNameOf(view.getContext());
+                boolean pageOk = page != null && isListHidePage(page);
+                String adapterName = shortName(adapter.getClass().getName());
+
+                // 先恢复（RecyclerView 复用），再判断
+                if (HIDDEN_ROWS.containsKey(view)) restoreRow(view);
+
+                // ① 第一优先：ViewHolder 自己持有的联系人字段（41.0.0 的 AbsSelectableViewHolder.i 就是 IMContact，
+                //    这条路径跟 adapter 结构、跟 ViewHolder 类名都无关）
+                String uid = holderImContactUid(holder);
+
+                // ② 第二优先：页面是好友列表页时，退回 adapter 取行数据
+                String itemCls = "-";
+                if (uid == null && pageOk) {
+                    Object item = adapterGetItem(adapter, pos);
+                    if (item != null && !(item instanceof android.view.View)) {
+                        itemCls = shortName(item.getClass().getName());
+                        uid = inviteUid(item);
+                        if (uid == null || uid.isEmpty()) uid = deepUid(item);
+                        if (uid == null || uid.isEmpty()) uid = null;
+                    }
+                }
+
+                if (SAMPLE_LOG_N < 10) {
+                    SAMPLE_LOG_N++;
+                    Xp.log(TAG + ": row @" + shortName(page) + " adapter=" + adapterName
+                            + " holder=" + shortName(holder.getClass().getName())
+                            + " item=" + itemCls + " uid=" + uid
+                            + (uid == null ? "" : " hidden=" + uids.contains(uid)));
+                }
+
+                if (uid == null || uid.isEmpty() || !uids.contains(uid)) return;
+
+                if (collapseRowView(view, "list:" + uid)) {
+                    Xp.log(TAG + ": list row hidden @" + shortName(page)
+                            + " holder=" + shortName(holder.getClass().getName())
+                            + " [uid]=" + uid);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * 一起看/多选邀请面板的绑定点（AbsSelectableViewHolder.I3）。
+     * this.i 是 IMContact，命中隐藏名单就把整行折叠；否则恢复（列表滚动复用）。
+     */
+    private static class SelectableBindHideHook extends Hook {
+        @Override
+        protected void afterHookedMethod(Param param) {
+            try {
+                if (!enabled || uids.isEmpty()) return;
+                Object holder = param.thisObject;
+                if (holder == null) return;
+                Object v = safeField(holder, "itemView");
+                if (!(v instanceof android.view.View)) return;
+                android.view.View view = (android.view.View) v;
+
+                if (HIDDEN_ROWS.containsKey(view)) restoreRow(view);
+
+                String uid = holderImContactUid(holder);
+                if (uid == null || uid.isEmpty()) return;
+                if (SAMPLE_LOG_N < 10) {
+                    SAMPLE_LOG_N++;
+                    Xp.log(TAG + ": multiselect row holder=" + shortName(holder.getClass().getName())
+                            + " uid=" + uid + " hidden=" + uids.contains(uid));
+                }
+                if (!uids.contains(uid)) return;
+                if (collapseRowView(view, "ms:" + uid)) {
+                    Xp.log(TAG + ": list row hidden @multiselect holder="
+                            + shortName(holder.getClass().getName()) + " [uid]=" + uid);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static volatile int SAMPLE_LOG_N = 0;
+
+    /**
+     * 从 ViewHolder（含父类）里找类型为 IMContact / IMMember / IMUser 的字段，取 uid。
+     * 41.0.0 的 AbsSelectableViewHolder.i 就是 IMContact —— 这条路径与 adapter 结构无关，
+     * 也不依赖具体 ViewHolder 子类名，抖音改名字改不到它。
+     */
+    private static String holderImContactUid(Object holder) {
+        if (holder == null) return null;
+        for (Class<?> c = holder.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            java.lang.reflect.Field[] fs;
+            try {
+                fs = c.getDeclaredFields();
+            } catch (Throwable t) {
+                continue;
+            }
+            for (java.lang.reflect.Field f : fs) {
+                Class<?> t = f.getType();
+                if (t.isPrimitive() || t == String.class) continue;
+                String tn = t.getName();
+                if (!tn.contains("IMContact") && !tn.contains("IMMember") && !tn.contains("IMUser")) continue;
+                try {
+                    f.setAccessible(true);
+                    Object o = f.get(holder);
+                    if (o == null) continue;
+                    String uid = inviteUid(o);
+                    if (uid != null && !uid.isEmpty()) return uid;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 类名像即时通讯联系人/成员/分享目标/申请项。 */
+    private static boolean looksContact(String cn) {
+        if (cn == null) return false;
+        return cn.contains("IMContact") || cn.contains("IMMember") || cn.contains("IMUser")
+                || cn.contains("ShareTarget") || cn.contains("Selectable")
+                || cn.contains("Friend") || cn.contains("Contact") || cn.contains("Notice");
+    }
+
+    /** ViewHolder 自己持有的数据对象（mItem/item/mData/data/mContact/mMember/mUser）。 */
+    private static Object holderData(Object holder) {
+        String[] names = {"mItem", "item", "mData", "data", "mContact", "mMember", "mUser"};
+        for (String n : names) {
+            Object o = safeField(holder, n);
+            if (o != null && !(o instanceof android.view.View) && !(o instanceof android.content.Context)) {
+                return o;
+            }
+        }
+        return null;
+    }
+
+    /** 包装对象里再挖一层，找出真正的联系人对象再取 uid。 */
+    private static String deepUid(Object item) {
+        try {
+            for (Class<?> c = item.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                    if (f.getType().isPrimitive() || f.getType() == String.class) continue;
+                    try {
+                        f.setAccessible(true);
+                        Object o = f.get(item);
+                        if (o == null || o == item) continue;
+                        if (!looksContact(o.getClass().getName())) continue;
+                        String s = inviteUid(o);
+                        if (s != null && !s.isEmpty()) return s;
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /** 好友列表类页面的 Activity 名特征（一起看邀请 / 互动消息 / 朋友申请 / 联系人选择）。 */
+    private static final String[] LIST_HIDE_PAGES = {
+            "InvitePanel", "InviteFriend", "CallingInvite", "InteractionMessage",
+            "InteractionNotice", "NewFriend", "FriendRequest", "FriendApply",
+            "SelectContact", "ShareList"};
+
+    private static boolean isListHidePage(String activity) {
+        if (activity == null) return false;
+        for (String h : LIST_HIDE_PAGES) {
+            if (activity.contains(h)) return true;
+        }
+        return false;
+    }
+
+    private static String shortName(String cls) {
+        int i = cls == null ? -1 : cls.lastIndexOf('.');
+        return i < 0 ? String.valueOf(cls) : cls.substring(i + 1);
+    }
+
+    /** 从 View 的 Context 上溯到 Activity 类名；itemView 一般就是 Activity context。 */
+    private static String activityNameOf(android.content.Context c) {
+        int guard = 0;
+        while (c != null && guard++ < 12) {
+            if (c instanceof android.app.Activity) return c.getClass().getName();
+            if (!(c instanceof android.content.ContextWrapper)) return null;
+            c = ((android.content.ContextWrapper) c).getBaseContext();
+        }
+        return null;
+    }
+
+    /** adapter.getItem(int)：逐级父类找，找不到返回 null（不猜别的字段）。 */
+    private static Object adapterGetItem(Object adapter, int pos) {
+        for (Class<?> c = adapter.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                java.lang.reflect.Method m = c.getDeclaredMethod("getItem", int.class);
+                m.setAccessible(true);
+                return m.invoke(adapter, pos);
+            } catch (NoSuchMethodException ignored) {
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+        // 很多抖音 adapter（如 41.0.0 的 invite.multiselect.PanelListAdapter）没有 getItem(int)，
+        // 数据直接放在自己的 List 字段里 —— 这里按字段类型取，仍然不猜名字。
+        for (Class<?> c = adapter.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            java.lang.reflect.Field[] fs;
+            try {
+                fs = c.getDeclaredFields();
+            } catch (Throwable t) {
+                continue;
+            }
+            for (java.lang.reflect.Field f : fs) {
+                if (!java.util.List.class.isAssignableFrom(f.getType())) continue;
+                try {
+                    f.setAccessible(true);
+                    Object o = f.get(adapter);
+                    if (!(o instanceof java.util.List)) continue;
+                    java.util.List<?> l = (java.util.List<?>) o;
+                    if (pos < 0 || pos >= l.size()) continue;
+                    Object it = l.get(pos);
+                    if (it != null) return it;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 折叠一行：GONE + 宽高归零，原值入 HIDDEN_ROWS 供复用恢复。 */
+    private static boolean collapseRowView(android.view.View v, String why) {
+        try {
+            if (v == null || v.getVisibility() == android.view.View.GONE) return false;
+            android.view.ViewGroup.LayoutParams lp = v.getLayoutParams();
+            synchronized (HIDDEN_ROWS) {
+                if (!HIDDEN_ROWS.containsKey(v)) {
+                    HIDDEN_ROWS.put(v, new int[]{
+                            lp == null ? -1 : lp.width, lp == null ? -1 : lp.height});
+                }
+            }
+            v.setVisibility(android.view.View.GONE);
+            if (lp != null) {
+                lp.width = 0;
+                lp.height = 0;
+                v.setLayoutParams(lp);
+            }
+            return true;
+        } catch (Throwable t) {
+            return false;
         }
     }
 
@@ -6225,9 +6855,9 @@ public class MainHook implements IXposedHookLoadPackage {
         String cn = contact.getClass().getName();
         String[] getters;
         if (cn.contains("IMMember")) {
-            getters = new String[]{"LJIJJLI", "getUidS", "getUid", "getSingleId"};
+            getters = new String[]{"LJIJJLI", "getUidS", "getUid", "getSingleId", "toUidString"};
         } else {
-            getters = new String[]{"getUidS", "getUid", "getSingleId", "getSecUid"};
+            getters = new String[]{"getUidS", "getUid", "getSingleId", "toUidString", "getSecUid"};
         }
         try {
             String s = tryStr(contact, getters);
@@ -6245,7 +6875,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private static Object safeField(Object o, String name) {
         if (o == null) return null;
         try {
-            return XposedHelpers.getObjectField(o, name);
+            return Xp.getObjectField(o, name);
         } catch (Throwable t) {
             return null;
         }
@@ -6288,11 +6918,11 @@ public class MainHook implements IXposedHookLoadPackage {
             v.getLayoutParams().height = 0;
             v.setLayoutParams(v.getLayoutParams());
         }
-        XposedBridge.log(TAG + ": row hidden [" + label + " uid]=" + uid);
+        Xp.log(TAG + ": row hidden [" + label + " uid]=" + uid);
     }
 
     /** 单元格命中名单则折叠。featureKey 指定所属开关；label 仅用于日志。 */
-    private static class HideCellHook extends XC_MethodHook {
+    private static class HideCellHook extends Hook {
         private final String featureKey;
         private final String label;
         HideCellHook() { this(null, "cell"); }
@@ -6301,7 +6931,7 @@ public class MainHook implements IXposedHookLoadPackage {
             this.label = label;
         }
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 Object contact = param.args.length > 0 ? param.args[0] : null;
                 recordFriend(contact);
@@ -6314,28 +6944,79 @@ public class MainHook implements IXposedHookLoadPackage {
     /** 拿到 Application 上下文后：查 Provider + 注册广播接收器。 */
     private static void installContextHook(ClassLoader cl) {
         try {
-            Class<?> appCls = XposedHelpers.findClass(Application.class.getName(), cl);
-            XposedHelpers.findAndHookMethod(appCls, "attach", Context.class,
-                    new XC_MethodHook() {
+            Class<?> appCls = Xp.findClass(Application.class.getName(), cl);
+            Xp.findAndHookMethod(appCls, "attach", Context.class,
+                    new Hook() {
                         @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
+                        protected void afterHookedMethod(Param param) {
                             try {
                                 Context ctx = (Context) param.thisObject;
                                 initTransport(ctx);
                             } catch (Throwable t) {
-                                XposedBridge.log(TAG + ": transport init failed: " + t);
+                                Xp.log(TAG + ": transport init failed: " + t);
                             }
                         }
                     });
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": context hook failed: " + t);
+            Xp.log(TAG + ": context hook failed: " + t);
         }
     }
 
+    /** handleLoadPackage 时拿到的宿主版本串，供 Context 就绪后重写 hooklog 用 */
+    static volatile String HOST_VER = "?";
+
+    /** handleLoadPackage 时的宿主 ClassLoader，供 Context 就绪后重试钩子用 */
+    static volatile ClassLoader HOST_CL;
+
     private static void initTransport(Context ctx) {
         APP_CTX = ctx;
+        try { com.secret.dyhide.ai.ImAutoReply.attach(ctx); } catch (Throwable ignored) { }
+        try { com.secret.dyhide.ai.AutoComment.attach(ctx); } catch (Throwable ignored) { }
+        // handleLoadPackage 阶段还没有 Context，那时写 hooklog 只能落到私有目录。
+        // Context 一就绪就重写一次，让 hooklog 和 dexmap/adapt_log 落在同一个目录。
+        if (!hookLogReflushed) {
+            hookLogReflushed = true;
+            String ver = HOST_VER;
+            if (ver == null || ver.startsWith("?")) {
+                try {
+                    android.content.pm.PackageInfo pi = ctx.getPackageManager()
+                            .getPackageInfo(TARGET_PKG, 0);
+                    ver = pi.versionName + "(" + pi.versionCode + ")";
+                    HOST_VER = ver;
+                } catch (Throwable ignored) {
+                }
+            }
+            try { DexClassMap.flushHooks(ver); } catch (Throwable ignored) {}
+        }
         boolean first = !transportInited;
         transportInited = true;
+
+        // Context 就绪 = 外部目录可读 = dexmap 读得到。这时重试那些因读不到
+        // dexmap 而退回硬编码、结果装失败的钩子。
+        if (!deferredRetried) {
+            deferredRetried = true;
+            try {
+                DexClassMap.load();     // 目录变了，这次能真读到
+                java.util.List<DeferredTask> todo;
+                synchronized (DEFERRED) {
+                    todo = new java.util.ArrayList<>(DEFERRED);
+                    DEFERRED.clear();
+                }
+                ClassLoader cl = HOST_CL;
+                if (cl != null && !todo.isEmpty()) {
+                    int ok = 0;
+                    for (DeferredTask t : todo) {
+                        try { if (t.run(cl)) ok++; } catch (Throwable e) {
+                            Xp.log(TAG + ": deferred retry failed: " + e);
+                        }
+                    }
+                    Xp.log(TAG + ": deferred hooks retried " + ok + "/" + todo.size());
+                    try { DexClassMap.flushHooks(HOST_VER); } catch (Throwable ignored) {}
+                }
+            } catch (Throwable t) {
+                Xp.log(TAG + ": deferred retry error: " + t);
+            }
+        }
         // v8.0 修复：移除旧版「Provider 查询后覆盖配置」逻辑。
         // 配置源已迁移到抖音私有目录 dyhide/xpro_hide.txt（handleLoadPackage 时 loadPersistedConfig），
         // 新包 provider 无数据，返回空 entries 会把正确配置覆盖成只剩 enabled 一行（重启后失效、联系人归零的根因）。
@@ -6357,9 +7038,9 @@ public class MainHook implements IXposedHookLoadPackage {
             } else {
                 ctx.registerReceiver(receiver, filter);
             }
-            XposedBridge.log(TAG + ": update receiver registered");
+            Xp.log(TAG + ": update receiver registered");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": receiver register failed: " + t);
+            Xp.log(TAG + ": receiver register failed: " + t);
         }
     }
 
@@ -6371,10 +7052,10 @@ public class MainHook implements IXposedHookLoadPackage {
                 if (ACTION_RECHECK.equals(action)) {
                     // 主进程才有 MainActivity 引用，这里才能弹检测提示
                     boolean hasAct = LAST_ACTIVITY.get() != null;
-                    XposedBridge.log(TAG + ": recheck broadcast received, hasActivity=" + hasAct);
+                    Xp.log(TAG + ": recheck broadcast received, hasActivity=" + hasAct);
                     if (hasAct) {
                         try { CompatCheck.rerun(); }
-                        catch (Throwable t) { XposedBridge.log(TAG + ": recheck rerun failed " + t); }
+                        catch (Throwable t) { Xp.log(TAG + ": recheck rerun failed " + t); }
                     } else {
                         // 主进程也没 Activity：直接清 stamp，下次进入自动检测
                         try {
@@ -6393,12 +7074,12 @@ public class MainHook implements IXposedHookLoadPackage {
                 if (ACTION_OPEN_PANEL.equals(action)) {
                     android.app.Activity a = LAST_ACTIVITY.get();
                     Context pc = a != null ? a : APP_CTX;
-                    XposedBridge.log(TAG + ": open-panel broadcast ctx="
+                    Xp.log(TAG + ": open-panel broadcast ctx="
                             + (pc == null ? "null" : pc.getClass().getName()));
                     try {
                         InAppPanel.show(pc);
                     } catch (Throwable e) {
-                        XposedBridge.log(TAG + ": panel open FAILED: "
+                        Xp.log(TAG + ": panel open FAILED: "
                                 + android.util.Log.getStackTraceString(e));
                     }
                     return;
@@ -6411,10 +7092,10 @@ public class MainHook implements IXposedHookLoadPackage {
                 boolean en = intent.getBooleanExtra("enabled", true);
                 apply(entries == null ? "" : entries, en);
                 persistConfig(context, entries == null ? "" : entries, en);
-                XposedBridge.log(TAG + ": broadcast applied uids=" + uids.size()
+                Xp.log(TAG + ": broadcast applied uids=" + uids.size()
                         + " names=" + names.size() + " enabled=" + enabled);
             } catch (Throwable t) {
-                XposedBridge.log(TAG + ": broadcast error: " + t);
+                Xp.log(TAG + ": broadcast error: " + t);
             }
         }
     }
@@ -6501,16 +7182,16 @@ public class MainHook implements IXposedHookLoadPackage {
             out.setPackage(MY_PKG);
             out.putExtra("data", sb.toString());
             context.sendBroadcast(out);
-            XposedBridge.log(TAG + ": replied friends=" + FRIENDS.size());
+            Xp.log(TAG + ": replied friends=" + FRIENDS.size());
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": replyFriends failed: " + t);
+            Xp.log(TAG + ": replyFriends failed: " + t);
         }
     }
 
     /** 关系全量同步投递点：扫描 Response 的全部 List 出口采集好友 */
-    private static class RelationFetchHook extends XC_MethodHook {
+    private static class RelationFetchHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 if (param.args.length < 2 || param.args[1] == null) return;
                 Object resp = param.args[1];
@@ -6539,7 +7220,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 synchronized (FRIENDS) {
                     after = FRIENDS.size();
                 }
-                XposedBridge.log(TAG + ": rel fired " + dbg + " friends "
+                Xp.log(TAG + ": rel fired " + dbg + " friends "
                         + before + "->" + after);
                 if (after > before) {
                     forcePublishFriends();
@@ -6550,9 +7231,9 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** 观察者 onChanged 直达采集 */
-    private static class ObserverChangedHook extends XC_MethodHook {
+    private static class ObserverChangedHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 if (param.args.length > 0) recordDeep(param.args[0], 0);
             } catch (Throwable ignored) {
@@ -6595,7 +7276,7 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** hook 订阅方法，把 Observer/Function1 参数换成代理 */
-    private static class WrapCallbackHook extends XC_MethodHook {
+    private static class WrapCallbackHook extends Hook {
         private final int idx;
 
         WrapCallbackHook(int idx) {
@@ -6603,7 +7284,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         @Override
-        protected void beforeHookedMethod(MethodHookParam param) {
+        protected void beforeHookedMethod(Param param) {
             try {
                 if (param.args.length <= idx) return;
                 Object cb = param.args[idx];
@@ -6650,9 +7331,9 @@ public class MainHook implements IXposedHookLoadPackage {
 
 
     /** ViewModel 的 UA/ZA(List)：整份好友列表入口 */
-    private static class ViewModelListRecordHook extends XC_MethodHook {
+    private static class ViewModelListRecordHook extends Hook {
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 Object v = param.args.length > 0 ? param.args[0] : null;
                 if (v == null) return;
@@ -6662,7 +7343,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     Long last = DEBUG_THROTTLE.get("vmlist");
                     if (last == null || now - last > 5000) {
                         DEBUG_THROTTLE.put("vmlist", now);
-                        XposedBridge.log(TAG + ": vmlist "
+                        Xp.log(TAG + ": vmlist "
                                 + v.getClass().getName() + " size=" + size);
                     }
                 }
@@ -6674,7 +7355,7 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /** LiveData setValue/postValue：捕获所有流经的数据 */
-    private static class LiveDataRecordHook extends XC_MethodHook {
+    private static class LiveDataRecordHook extends Hook {
         private final String tag;
 
         LiveDataRecordHook() {
@@ -6686,7 +7367,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         @Override
-        protected void afterHookedMethod(MethodHookParam param) {
+        protected void afterHookedMethod(Param param) {
             try {
                 if (param.args.length > 0) {
                     cheapRecord(param.args[0]);
@@ -6740,11 +7421,11 @@ public class MainHook implements IXposedHookLoadPackage {
                 FileOutputStream direct = new FileOutputStream(dst, false);
                 direct.write(body);
                 direct.close();
-                XposedBridge.log(TAG + ": persist via direct fallback");
+                Xp.log(TAG + ": persist via direct fallback");
             }
             return true;
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": persist failed: " + t + " @ " + callerTag());
+            Xp.log(TAG + ": persist failed: " + t + " @ " + callerTag());
             return false;
         } finally {
             if (out != null) {
@@ -6773,9 +7454,9 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                 }
             }
-            XposedBridge.log(TAG + ": friends loaded " + FRIENDS.size());
+            Xp.log(TAG + ": friends loaded " + FRIENDS.size());
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": no friends cache");
+            Xp.log(TAG + ": no friends cache");
         }
     }
 
@@ -6801,10 +7482,10 @@ public class MainHook implements IXposedHookLoadPackage {
                 entries = raw;
             }
             apply(entries, en);
-            XposedBridge.log(TAG + ": persisted config loaded uids=" + uids.size()
+            Xp.log(TAG + ": persisted config loaded uids=" + uids.size()
                     + " names=" + names.size() + " enabled=" + enabled);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": no persisted config ("
+            Xp.log(TAG + ": no persisted config ("
                     + t.getClass().getSimpleName() + ")");
         }
     }
@@ -7071,7 +7752,7 @@ public class MainHook implements IXposedHookLoadPackage {
         tempTipOn = cleanTip(tipOn);
         tempTipOff = cleanTip(tipOff);
         persistCurrent();
-        XposedBridge.log(TAG + ": longpress options delay=" + longPressMs
+        Xp.log(TAG + ": longpress options delay=" + longPressMs
                 + " tipOn=" + tempTipOn + " tipOff=" + tempTipOff);
     }
 
@@ -7087,7 +7768,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
         tempPaused = !tempPaused;
         enabled = enabledSaved;
-        XposedBridge.log(TAG + ": temp pause=" + tempPaused + " effective=" + enabled
+        Xp.log(TAG + ": temp pause=" + tempPaused + " effective=" + enabled
                 + " delay=" + longPressMs);
         if (tempPaused) {
             clearAllMutatedBackups();
@@ -7150,7 +7831,7 @@ public class MainHook implements IXposedHookLoadPackage {
     static void setProfileEntryEnabled(boolean on) {
         profileEntryEnabled = on;
         persistCurrent();
-        XposedBridge.log(TAG + ": profile-entry enabled=" + on);
+        Xp.log(TAG + ": profile-entry enabled=" + on);
         if (!on) restoreProfileEntries();
     }
 
@@ -7195,7 +7876,7 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!ns.isEmpty()) profileEntryEnabled = true;
         persistCurrent();
         restoreProfileEntries();
-        XposedBridge.log(TAG + ": profile-entry names set " + ns + " enabled=" + profileEntryEnabled);
+        Xp.log(TAG + ": profile-entry names set " + ns + " enabled=" + profileEntryEnabled);
     }
 
     // ---- 个人主页标签逐个隐藏 ----
@@ -7248,7 +7929,7 @@ public class MainHook implements IXposedHookLoadPackage {
         profileTabNames = ns;
         if (!ns.isEmpty()) profileTabEnabled = true;
         persistCurrent();
-        XposedBridge.log(TAG + ": profile-tab names set " + ns + " enabled=" + profileTabEnabled);
+        Xp.log(TAG + ": profile-tab names set " + ns + " enabled=" + profileTabEnabled);
     }
 
     static boolean isCleanStorageHidden() { return cleanStorageHidden; }
@@ -7484,7 +8165,7 @@ public class MainHook implements IXposedHookLoadPackage {
         if (ctx == null) return;
         boolean ok = saveAll(ctx, en, feats, topbarHidden, visitorHidden, interactHidden,
                 blockEnterHidden, cleanStorageHidden, profileEntryEnabled);
-        if (!ok) XposedBridge.log(TAG + ": saveConfig failed");
+        if (!ok) Xp.log(TAG + ": saveConfig failed");
     }
 
     /**
@@ -7515,17 +8196,17 @@ public class MainHook implements IXposedHookLoadPackage {
         }
         String pn = currentProcessName();
         if (!pn.isEmpty() && !TARGET_PKG.equals(pn)) {
-            XposedBridge.log(TAG + ": saveAll skipped in " + pn);
+            Xp.log(TAG + ": saveAll skipped in " + pn);
             return false;
         }
         boolean ok = persistConfig(ctx, serializeEntries(), en);
         if (ok) {
-            XposedBridge.log(TAG + ": config saved DIRECT features=" + features
+            Xp.log(TAG + ": config saved DIRECT features=" + features
                     + " interact=" + interact + " topbar=" + topbar
                     + " profileentry=" + profileEntry
                     + " tempPaused=" + tempPaused + " @ saveAll");
         } else {
-            XposedBridge.log(TAG + ": config save FAILED @ saveAll");
+            Xp.log(TAG + ": config save FAILED @ saveAll");
         }
         return ok;
     }
@@ -7539,8 +8220,8 @@ public class MainHook implements IXposedHookLoadPackage {
         }
         try {
             Class<?> at = Class.forName("android.app.ActivityThread");
-            Object obj = XposedHelpers.callStaticMethod(at, "currentActivityThread");
-            Object pn = XposedHelpers.callMethod(obj, "getProcessName");
+            Object obj = Xp.callStaticMethod(at, "currentActivityThread");
+            Object pn = Xp.callMethod(obj, "getProcessName");
             return pn == null ? "" : String.valueOf(pn);
         } catch (Throwable ignored) {
         }
@@ -7559,13 +8240,13 @@ public class MainHook implements IXposedHookLoadPackage {
         // 内存里可能是旧值，写盘会把主进程刚保存的配置整份覆盖（"保存后重启全恢复"的根因）
         String pn = currentProcessName();
         if (!pn.isEmpty() && !TARGET_PKG.equals(pn)) {
-            XposedBridge.log(TAG + ": persist skipped in " + pn);
+            Xp.log(TAG + ": persist skipped in " + pn);
             return;
         }
         String entries = serializeEntries();
         boolean ok = persistConfig(ctx, entries, enabledSaved);
         if (!ok) return; // 写失败就不再打"config saved"，避免误判为保存成功
-        XposedBridge.log(TAG + ": config saved uids=" + uids.size()
+        Xp.log(TAG + ": config saved uids=" + uids.size()
                 + " names=" + names.size() + " features=" + features
                 + " proc=" + currentProcessName() + " @ " + callerTag());
     }
@@ -7595,8 +8276,26 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    private static void filterList(XC_MethodHook.MethodHookParam param, int argIdx, String label) {
+    private static void filterList(Param param, int argIdx, String label) {
         try {
+            // 首次进入每个 (位置, 宿主类) 记一行：先确认钩子到底有没有被调用，
+            // 再谈名单有没有命中 —— 这两件事以前在日志里完全看不见。
+            try {
+                String owner0 = param.thisObject == null ? "?"
+                        : param.thisObject.getClass().getName();
+                String ck = "call|" + label + "|" + owner0;
+                synchronized (DIAG_DONE) {
+                    if (!DIAG_DONE.contains(ck) && DIAG_DONE.size() <= 40) {
+                        DIAG_DONE.add(ck);
+                        List<?> l0 = param.args[argIdx] instanceof List
+                                ? (List<?>) param.args[argIdx] : null;
+                        Xp.log(TAG + ": filter-call [" + label + " by " + owner0
+                                + "] enabled=" + enabled + " uids=" + uids.size()
+                                + " n=" + (l0 == null ? -1 : l0.size()));
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
             if (!enabled || uids.isEmpty()) return;
             String fk = featureOf(label);
             // 无归属 label（如通用 base-adapter:LJLLLLLL）：按 thisObject 实际类名推断功能开关，
@@ -7605,8 +8304,13 @@ public class MainHook implements IXposedHookLoadPackage {
                 fk = featureOfOwner(param.thisObject.getClass().getName());
             }
             if (fk != null && !isFeatureOn(fk)) return;
-            List<?> list = (List<?>) param.args[argIdx];
-            if (list == null || list.isEmpty()) return;
+            // 守卫：参数不是 List 直接退出。LJLLLLLL(TraceLog) 这类同参数个数的方法
+            // 会被按参数量匹配的 hook 带上，以前在这里直接 (List) 强转 →
+            // ClassCastException: TraceLog cannot be cast to java.util.List
+            Object raw = param.args[argIdx];
+            if (!(raw instanceof List)) return;
+            List<?> list = (List<?>) raw;
+            if (list.isEmpty()) return;
             String owner = param.thisObject == null ? "?"
                     : param.thisObject.getClass().getName();
             ArrayList<Object> keep = new ArrayList<>(list.size());
@@ -7625,15 +8329,90 @@ public class MainHook implements IXposedHookLoadPackage {
             }
             if (removed > 0) {
                 param.args[argIdx] = keep;
-                XposedBridge.log(TAG + ": filtered " + removed + " item(s) [" + label
+                Xp.log(TAG + ": filtered " + removed + " item(s) [" + label
                         + " by " + owner + "]");
-            } else {
-                // debug disabled in clean build
-
+            } else if (!uids.isEmpty()) {
+                // 名单非空但一条都没删 → 十有八九是拿不到 uid（新版本换了用户模型类）。
+                // 每个 (label, owner) 只记一次，把前 3 个元素的类名/字符串字段全打出来，
+                // 供下一版按真实字段名修 resolveUid()。
+                diagNoMatch(label, owner, list);
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": filter error [" + label + "]: " + t);
+            Xp.log(TAG + ": filter error [" + label + "]: " + t);
         }
+    }
+
+    /** 「名单非空但一条没删」的诊断去重表 */
+    private static final Set<String> DIAG_DONE = new HashSet<>();
+
+    private static void diagNoMatch(String label, String owner, List<?> list) {
+        try {
+            String k = label + "|" + owner;
+            synchronized (DIAG_DONE) {
+                if (DIAG_DONE.contains(k) || DIAG_DONE.size() > 40) return;
+                DIAG_DONE.add(k);
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append("uid-diag [").append(label).append(" by ").append(owner)
+                    .append("] n=").append(list.size()).append(" uids=").append(uids.size());
+            int shown = 0;
+            for (Object it : list) {
+                if (it == null) continue;
+                sb.append("\n    item").append(shown).append(' ')
+                        .append(it.getClass().getName())
+                        .append(" | declared=").append(declaredUidRaw(it))
+                        .append(" | strings=").append(stringFields(it));
+                if (++shown >= 3) break;
+            }
+            Xp.log(TAG + sb.toString());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String declaredUidRaw(Object item) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            Class<?> c = item.getClass();
+            for (int d = 0; d < 3 && c != null && c != Object.class; d++, c = c.getSuperclass()) {
+                for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                    String n = f.getName();
+                    if (!"uid".equals(n) && !"uidS".equals(n) && !"userId".equals(n)) continue;
+                    try {
+                        f.setAccessible(true);
+                        Object v = f.get(item);
+                        if (v != null) sb.append(n).append('=').append(v).append(';');
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return sb.length() == 0 ? "-" : sb.toString();
+    }
+
+    private static String stringFields(Object item) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            Class<?> c = item.getClass();
+            for (int d = 0; d < 3 && c != null && c != Object.class; d++, c = c.getSuperclass()) {
+                for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                    if (f.getType() != String.class) continue;
+                    try {
+                        f.setAccessible(true);
+                        Object v = f.get(item);
+                        if (v instanceof String && ((String) v).length() > 0) {
+                            String s = (String) v;
+                            if (s.length() > 40) s = s.substring(0, 40) + "…";
+                            sb.append(f.getName()).append('=').append(s).append(' ');
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    if (sb.length() > 600) return sb.toString();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return sb.toString();
     }
 
     /**
@@ -7648,18 +8427,18 @@ public class MainHook implements IXposedHookLoadPackage {
             if (fk != null && !isFeatureOn(fk)) return;
             // 40.8.0 TA()；41.3.0 XF()（TA 已删除）——两个候选都试。
             Object liveData = null;
-            try { liveData = XposedHelpers.callMethod(vm, "XF"); } catch (Throwable ignored) {
+            try { liveData = Xp.callMethod(vm, "XF"); } catch (Throwable ignored) {
             }
             if (liveData == null) {
-                try { liveData = XposedHelpers.callMethod(vm, "TA"); } catch (Throwable ignored) {
+                try { liveData = Xp.callMethod(vm, "TA"); } catch (Throwable ignored) {
                 }
             }
             if (liveData == null) return;
-            Object state = XposedHelpers.callMethod(liveData, "getValue");
+            Object state = Xp.callMethod(liveData, "getValue");
             if (state == null) return;
-            Object rawListState = XposedHelpers.callMethod(state, "LJII");
+            Object rawListState = Xp.callMethod(state, "LJII");
             if (rawListState == null) return;
-            Object listObj = XposedHelpers.getObjectField(rawListState, "LIZ");
+            Object listObj = Xp.getObjectField(rawListState, "LIZ");
             if (!(listObj instanceof java.util.List)) return;
             java.util.List<?> list = (java.util.List<?>) listObj;
             if (list.isEmpty()) return;
@@ -7672,7 +8451,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 lastRelDiag = System.currentTimeMillis();
                 String t0 = list.isEmpty() ? "-" : list.get(0).getClass().getName();
                 String u0 = list.isEmpty() ? "-" : String.valueOf(resolveUid(list.get(0)));
-                XposedBridge.log(TAG + ": rel-diag [" + label + "] size=" + list.size()
+                Xp.log(TAG + ": rel-diag [" + label + "] size=" + list.size()
                         + " drop=" + drop.size() + " type0=" + t0 + " uid0=" + u0);
             }
             if (drop.isEmpty()) return;
@@ -7681,9 +8460,9 @@ public class MainHook implements IXposedHookLoadPackage {
             } catch (Throwable ignored) {
                 // 不可变 List 时退化为反射替换字段（多数为 ArrayList，不会走到这里）
             }
-            XposedBridge.log(TAG + ": filtered " + drop.size() + " item(s) [" + label + "]");
+            Xp.log(TAG + ": filtered " + drop.size() + " item(s) [" + label + "]");
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": relation-state filter error [" + label + "]: " + t);
+            Xp.log(TAG + ": relation-state filter error [" + label + "]: " + t);
         }
     }
 
@@ -7768,7 +8547,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
             } catch (Throwable ignored) {
             }
-            XposedBridge.log(TAG + ": " + sb);
+            Xp.log(TAG + ": " + sb);
         } catch (Throwable ignored) {
         }
     }
@@ -7825,7 +8604,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private static void diagFollowerSearch(String info) {
         if (System.currentTimeMillis() - lastRelSearchDiag > 6000) {
             lastRelSearchDiag = System.currentTimeMillis();
-            XposedBridge.log(TAG + ": fs-diag " + info);
+            Xp.log(TAG + ": fs-diag " + info);
         }
     }
 
@@ -7854,7 +8633,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
                 shown++;
             }
-            XposedBridge.log(TAG + ": " + sb);
+            Xp.log(TAG + ": " + sb);
         } catch (Throwable ignored) {
         }
     }
@@ -7903,7 +8682,7 @@ public class MainHook implements IXposedHookLoadPackage {
         // 直接反射取该字段的 User 再取 uid，避免通用深挖被 int/int 字段干扰。
         if (cn.startsWith("X.1PMi") || cn.equals("X.1PMi")) {
             Object user = null;
-            try { user = XposedHelpers.getObjectField(item, "LIZIZ"); } catch (Throwable ignored) {
+            try { user = Xp.getObjectField(item, "LIZIZ"); } catch (Throwable ignored) {
             }
             if (user != null) {
                 String s = uidOfAllowed(user);

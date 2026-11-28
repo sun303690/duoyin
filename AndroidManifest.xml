@@ -1,21 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.secret.dyhide"
-    android:versionCode="13"
-    android:versionName="13.0">
+    android:versionCode="29"
+    android:versionName="29.0">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
 
     <application
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:label="dyhide"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:allowBackup="false">
-
-        <meta-data android:name="xposedmodule" android:value="true"/>
-        <meta-data android:name="xposeddescription" android:value="dyhide · 按名单隐藏抖音联系人 v13.0"/>
-        <meta-data android:name="xposedminversion" android:value="82"/>
-        <meta-data android:name="xposedscope" android:value="com.ss.android.ugc.aweme"/>
-        <meta-data android:name="xposedsharedprefs" android:value="true"/>
 
         <activity
             android:name="com.secret.dyhide.SettingsActivity"
@@ -30,9 +26,17 @@
             android:name="com.secret.dyhide.ConfigProvider"
             android:authorities="com.secret.dyhide.config"
             android:exported="true"/>
+
+        <!-- 宿主进程无权写模块私有目录，日志由本 provider 代写 -->
+        <provider
+            android:name="com.secret.dyhide.LogProvider"
+            android:authorities="com.secret.dyhide.logs"
+            android:exported="true"/>
     </application>
 
     <queries>
         <package android:name="com.ss.android.ugc.aweme"/>
+        <!-- 宿主进程要 createPackageContext 到本模块，才能拿到模块自己的外部目录 -->
+        <package android:name="com.secret.dyhide"/>
     </queries>
 </manifest>

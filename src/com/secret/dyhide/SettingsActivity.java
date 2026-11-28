@@ -1,270 +1,278 @@
 package com.secret.dyhide;
 
 import android.app.Activity;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
-import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Color;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
-import android.widget.FrameLayout;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
-/**
- * 独立 App 主页（v11.0，仿 xfhide 风格）：
- * 全屏背景图打底 + 半透明圆角卡片，hero 卡片在滚动区内（不固定顶部）。
- * 配置统一在抖音内任意输入框输入 #dy 打开的面板中完成。
- */
+import java.io.File;
+
+import com.secret.dyhide.uikit.Cell;
+import com.secret.dyhide.uikit.Palette;
+import com.secret.dyhide.uikit.Ui;
+
+/** 模块独立入口页（v14，iOS 风格）：只做说明与快捷操作，配置在抖音内 #dy 完成。 */
 public class SettingsActivity extends Activity {
 
-    /** 功能分组名（与 #dy 面板一致） */
-    private static final String[] FEATURE_GROUPS = {"恢复", "消息列表", "视频", "主页", "侧边栏"};
-
-    /** 各组的功能项：显示名 → 说明（与 #dy 面板逐条对齐，v11.0 全量更新） */
-    private static final String[][][] FEATURE_ITEMS = {
-            {
-                    {"临时显示（长按消息页标题「消息」）", "长按消息页顶部「消息」临时恢复会话列表、进入拦截与分享面板；时长和提示词在 #dy 面板设置"},
-                    {"隐藏联系人消息提醒（横幅屏蔽 + 标题红点）", "隐藏联系人来私信时：应用内横幅不弹出，消息页标题「消息」旁出现红点提示；系统通知栏由厂商推送发出，无法改写"},
-            },
-            {
-                    {"隐藏消息列表会话", "隐藏消息页会话列表中的指定联系人"},
-                    {"隐藏消息页顶部头像条", "将消息页顶部「在线好友」头像栏整条隐藏"},
-                    {"隐藏互动消息（点赞/来访等）", "隐藏互动消息列表中的指定联系人"},
-                    {"隐藏搜索 / 更多聊天", "隐藏 IM 搜索结果与「更多聊天」中的指定联系人"},
-                    {"禁止进入聊天页 / 主页", "点击隐藏联系人时拦截其聊天页与个人主页"},
-            },
-            {
-                    {"隐藏视频 / 直播分享面板 / 头像条", "隐藏视频、直播的分享面板与联系人头像条中的指定联系人"},
-                    {"隐藏一起看邀请面板", "隐藏「一起看」邀请面板中的指定联系人"},
-            },
-            {
-                    {"隐藏关注 / 粉丝 / 互关 / 朋友列表", "隐藏四个关系列表及粉丝搜索中的指定联系人"},
-                    {"隐藏主页访客记录", "隐藏个人主页顶部「访客」入口中的指定联系人"},
-                    {"隐藏聊天记录管理页", "从「清理缓存 → 聊天记录」管理页数据中移除指定联系人会话"},
-                    {"隐藏个人主页卡片入口", "开启后勾选要隐藏的入口；不勾选不隐藏，全选才隐藏整排"},
-                    {"隐藏个人主页标签", "隐藏「我」页标签栏：作品/日常/收藏/喜欢/去过"},
-            },
-            {
-                    {"自定义删除左侧侧滑栏入口", "按名单删除左侧「我」页侧滑栏中的入口项"},
-                    {"自定义删除右侧侧滑栏入口", "按名单删除右侧首页侧滑栏中的入口项"},
-            },
-    };
-
-    private static final String TARGET_PKG = "com.ss.android.ugc.aweme";
-
-    // ---- 樱粉紫配色 ----
-    private static final int C_BG       = 0xFFFAF5F8;
-    private static final int C_TITLE    = 0xFF3A2A35;
-    private static final int C_SUB      = 0xFF8A7080;
-    private static final int C_ACCENT   = 0xFFD96C9F;
-    private static final int CARD_BG    = 0x99FFFFFF; // 半透明白卡片
-    private static final int BTN_BG     = 0xB3FFFFFF; // 半透明白按钮
-    private static final int CHIP_ON_BG = 0x1FD96C9F; // chip 激活底
-    private static final int DOT_ON     = 0xFF3BB273; // 绿点
-    private static final int DOT_OFF    = 0xFFE25454; // 红点
-    private static final int DIVIDER    = 0x1F3A2A35; // 半透明分隔线
-
     @Override
-    protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        final Palette p = Palette.of(this);
 
-        float d = getResources().getDisplayMetrics().density;
+        Window w = getWindow();
+        if (Build.VERSION.SDK_INT >= 21) {
+            w.setStatusBarColor(p.bg);
+            w.setNavigationBarColor(p.bg);
+        }
+        if (Build.VERSION.SDK_INT >= 23) {
+            View dv = w.getDecorView();
+            int flags = dv.getSystemUiVisibility();
+            if (!p.dark) flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            else flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            dv.setSystemUiVisibility(flags);
+        }
 
-        // 沉浸式：透明状态栏 + 深色状态栏文字（背景图透出），无任何固定标题区
+        LinearLayout root = Ui.v(this);
+        root.setBackgroundColor(p.bg);
+        int top = Ui.dp(this, 24);
         try {
-            Window w = getWindow();
-            w.addFlags(android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-            w.setStatusBarColor(0x00000000);
-            int fl = w.getDecorView().getSystemUiVisibility()
-                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                    | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-            w.getDecorView().setSystemUiVisibility(fl);
-            w.setNavigationBarColor(0x00000000);
+            int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
+            if (id > 0) top = getResources().getDimensionPixelSize(id);
         } catch (Throwable ignored) {
         }
+        root.setPadding(Ui.dp(this, 16), top + Ui.dp(this, 4), Ui.dp(this, 16), 0);
 
-        // ===== 根布局：背景图 + 滚动内容 =====
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(C_BG);
+        LinearLayout head = Ui.v(this);
+        head.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 14));
+        TextView t = Cell.bigTitle(this, p, "dyhide");
+        head.addView(t);
+        TextView sub = Ui.subtitle(this, "v14 · 按名单隐藏抖音联系人", p);
+        Ui.margins(sub, 0, Ui.dp(this, 3), 0, 0);
+        head.addView(sub);
+        root.addView(head);
 
-        ImageView bg = new ImageView(this);
-        Bitmap bgBmp = loadBitmap("app_bg", "drawable");
-        if (bgBmp != null) {
-            bg.setImageBitmap(bgBmp);
-            bg.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        }
-        bg.setAlpha(0.3f);
-        root.addView(bg, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        ScrollView sc = new ScrollView(this);
+        sc.setVerticalScrollBarEnabled(false);
+        LinearLayout body = Ui.v(this);
+        sc.addView(body);
+        root.addView(sc, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        ScrollView sv = new ScrollView(this);
-        sv.setFillViewport(true);
-        sv.setVerticalScrollBarEnabled(false);
-        LinearLayout body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(dp(d, 14), dp(d, 24), dp(d, 14), dp(d, 20));
-        sv.addView(body, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        root.addView(sv, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        // ===== hero 卡片（在滚动区内，不固定，紧凑尺寸） =====
-        FrameLayout hero = new FrameLayout(this);
-        GradientDrawable heroBg = new GradientDrawable();
-        heroBg.setColor(CARD_BG);
-        heroBg.setCornerRadius(dp(d, 20));
-        hero.setBackgroundDrawable(heroBg);
-        LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        heroLp.topMargin = dp(d, 6);
-        hero.setLayoutParams(heroLp);
-
-        LinearLayout heroLeft = new LinearLayout(this);
-        heroLeft.setOrientation(LinearLayout.VERTICAL);
-        heroLeft.setPadding(dp(d, 16), dp(d, 18), dp(d, 16), dp(d, 18));
-
-        ImageView icon = new ImageView(this);
-        Bitmap ic = loadBitmap("ic_launcher", "mipmap");
-        if (ic == null) ic = loadBitmap("ic_launcher", "drawable");
-        if (ic != null) icon.setImageBitmap(ic);
-        heroLeft.addView(icon, new LinearLayout.LayoutParams(dp(d, 44), dp(d, 44)));
-
-        TextView name = new TextView(this);
-        name.setText("dyhide");
-        name.setTextSize(22);
-        name.setTypeface(Typeface.DEFAULT_BOLD);
-        name.setTextColor(C_TITLE);
-        name.setPadding(0, dp(d, 10), 0, 0);
-        heroLeft.addView(name, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        TextView tagline = new TextView(this);
-        tagline.setText("按名单隐藏抖音联系人 · 配置在抖音内 #dy 面板完成");
-        tagline.setTextSize(11);
-        tagline.setTextColor(C_SUB);
-        tagline.setPadding(0, dp(d, 5), 0, 0);
-        heroLeft.addView(tagline, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        hero.addView(heroLeft, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
+        // 状态卡
+        LinearLayout hero = Cell.group(this, p);
+        LinearLayout heroRow = Ui.h(this);
+        Ui.pad(this, heroRow, 14, 13, 14, 13);
+        View dot = new View(this);
+        dot.setBackground(Ui.round(this, p.green, 99f));
+        heroRow.addView(dot, Ui.lp(Ui.dp(this, 9), Ui.dp(this, 9)));
+        LinearLayout heroCol = Ui.v(this);
+        Ui.margins(heroCol, Ui.dp(this, 10), 0, 0, 0);
+        heroRow.addView(heroCol);
+        heroCol.addView(Ui.text(this, "模块已安装", 15.5f, p.t1, true));
+        heroCol.addView(Ui.subtitle(this, "在 LSPosed 里启用并勾选抖音后重启抖音", p));
+        hero.addView(heroRow);
         body.addView(hero);
 
-        // ===== 使用方法 =====
-        body.addView(sectionHead(d, "使用方法"));
-        LinearLayout howCard = card(d, dp(d, 16));
-        howCard.addView(infoRow(d, "第一步", "打开抖音，进入任意聊天输入框"));
-        howCard.addView(divider(d, dp(d, 16)));
-        howCard.addView(infoRow(d, "第二步", "输入 #dy 并发送，弹出设置面板"));
-        howCard.addView(divider(d, dp(d, 16)));
-        howCard.addView(infoRow(d, "第三步", "开启需要的功能、勾选联系人并保存"));
-        body.addView(howCard);
+        body.addView(Cell.section(this, p, "使用步骤"));
+        LinearLayout steps = Cell.group(this, p);
+        Cell.addRow(steps, Cell.row(this, p, "1 · 启用模块",
+                "LSPosed → 模块 → dyhide → 勾选「抖音」", null, false, null), p);
+        Cell.addRow(steps, Cell.row(this, p, "2 · 重启抖音",
+                "从最近任务里划掉抖音再打开", null, false, null), p);
+        Cell.addRow(steps, Cell.row(this, p, "3 · 打开面板",
+                "任意输入框输入 #dy", Cell.chip(this, p, "#dy"), false, null), p);
+        body.addView(steps);
 
-        // ===== 功能一览（按组展示） =====
-        for (int g = 0; g < FEATURE_GROUPS.length; g++) {
-            body.addView(sectionHead(d, "功能一览 · " + FEATURE_GROUPS[g]));
-            LinearLayout featCard = card(d, dp(d, 16));
-            String[][] items = FEATURE_ITEMS[g];
-            for (int i = 0; i < items.length; i++) {
-                featCard.addView(infoRow(d, items[i][0], items[i][1]));
-                if (i < items.length - 1) featCard.addView(divider(d, dp(d, 16)));
+        body.addView(Cell.section(this, p, "快捷操作"));
+        LinearLayout acts = Cell.group(this, p);
+        Cell.addRow(acts, Cell.row(this, p, "打开抖音", null, null, true,
+                new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                try {
+                    Intent i = getPackageManager()
+                            .getLaunchIntentForPackage("com.ss.android.ugc.aweme");
+                    if (i == null) {
+                        toast("没找到抖音");
+                        return;
+                    }
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                } catch (Throwable e) {
+                    toast("启动失败：" + e);
+                }
             }
-            body.addView(featCard);
-        }
+        }), p);
+        Cell.addRow(acts, Cell.row(this, p, "复制触发词", "#dy", null, true,
+                new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                try {
+                    ClipboardManager cm = (ClipboardManager)
+                            getSystemService(Context.CLIPBOARD_SERVICE);
+                    cm.setPrimaryClip(ClipData.newPlainText("dyhide", "#dy"));
+                    toast("已复制 #dy，去抖音任意输入框粘贴");
+                } catch (Throwable e) {
+                    toast("复制失败");
+                }
+            }
+        }), p);
+        Cell.addRow(acts, Cell.row(this, p, "在抖音里打开隐藏面板",
+                "抖音在前台时点这里，不用打 #dy", null, true,
+                new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                try {
+                    Intent i = new Intent("com.secret.dyhide.OPEN_PANEL");
+                    i.setPackage("com.ss.android.ugc.aweme");
+                    i.addFlags(0x01000000 /* FLAG_RECEIVER_INCLUDE_BACKGROUND */);
+                    sendBroadcast(i);
+                    toast("已发送，切到抖音看看");
+                } catch (Throwable e) {
+                    toast("发送失败：" + e);
+                }
+            }
+        }), p);
+        body.addView(acts);
 
-        // ===== 底部版本号 =====
-        TextView ver = new TextView(this);
-        ver.setText("11.0");
-        ver.setTextSize(11);
-        ver.setTextColor(C_SUB);
-        ver.setGravity(Gravity.CENTER);
-        ver.setPadding(0, dp(d, 18), 0, 0);
-        body.addView(ver, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        body.addView(Cell.section(this, p, "日志"));
+        LinearLayout logs = Cell.group(this, p);
+        Cell.addRow(logs, Cell.row(this, p, "查看日志",
+                "hooklog / adapt_log / dexmap（本机直接读）", null, true,
+                new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                com.secret.dyhide.uikit.Dialogs.longText(SettingsActivity.this,
+                        "模块日志", readAllLogs());
+            }
+        }), p);
+        Cell.addRow(logs, Cell.row(this, p, "导出到 Download",
+                "打包成 txt，文件管理器里直接看", null, true,
+                new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                toast(exportLogs());
+            }
+        }), p);
+        body.addView(logs);
+
+        TextView tip = Ui.subtitle(this,
+                "配置与名单都保存在抖音私有目录，卸载抖音会一并清除。"
+                + "本模块只做界面级隐藏，数据仍在服务端，不要用于规避取证。", p);
+        Ui.pad(this, tip, 6, 18, 6, 28);
+        body.addView(tip);
 
         setContentView(root);
     }
 
-    /** 读取打包进 APK 的图片资源 */
-    private Bitmap loadBitmap(String name, String type) {
-        try {
-            int id = getResources().getIdentifier(name, type, getPackageName());
-            if (id != 0) return BitmapFactory.decodeResource(getResources(), id);
-        } catch (Throwable ignored) {
+    /** 模块自己的进程，可直接读私有目录里的 logs/ 与外部 files/ */
+    private String readAllLogs() {
+        StringBuilder sb = new StringBuilder();
+        String[] names = {"hooklog.txt", "adapt_log.txt", "dexmap.txt", "compat_stamp.txt", "runtime.txt"};
+        java.util.List<File> dirs = new java.util.ArrayList<File>();
+        dirs.add(new File(getFilesDir(), "logs"));
+        File ext = getExternalFilesDir(null);
+        if (ext != null) dirs.add(ext);
+        // hook 跑在抖音进程里，日志实际写在抖音的外部目录（本 App 通常读不到，
+        // 但部分 ROM 的 FUSE 策略较松，能读到就直接给用户看）
+        dirs.add(new File("/storage/emulated/0/Android/data/com.ss.android.ugc.aweme/files/com.secret.dyhide"));
+        dirs.add(new File("/data/user/0/com.ss.android.ugc.aweme/dyhide"));
+        sb.append("查找目录：\n");
+        for (File d : dirs) sb.append("  ").append(d.getAbsolutePath()).append("\n");
+        sb.append("\n");
+        boolean any = false;
+        for (File d : dirs) {
+            for (String n : names) {
+                File f = new File(d, n);
+                if (!f.isFile()) continue;
+                any = true;
+                sb.append("===== ").append(f.getAbsolutePath())
+                        .append(" (").append(f.length()).append(" bytes) =====\n");
+                sb.append(readFile(f)).append("\n");
+            }
         }
-        return null;
+        if (!any) {
+            sb.append("本 App 读不到日志文件。\n\n"
+                    + "hook 运行在抖音进程里，日志写在抖音自己的外部目录：\n"
+                    + "  Android/data/com.ss.android.ugc.aweme/files/com.secret.dyhide/\n\n"
+                    + "跨 App 读取另一个包的 Android/data 会被系统 FUSE 拦掉（Android 11+），"
+                    + "所以这里读不到属于正常现象。正确姿势：\n\n"
+                    + "1) 打开抖音，任意输入框输入 #dy\n"
+                    + "2) 面板 → 诊断 → 「查看日志」（直接看）或「导出日志到 Download」\n"
+                    + "3) 导出的 txt 在系统下载目录，任何 App 都能看\n\n"
+                    + "如果抖音里也看不到，说明钩子没跑：检查 LSPosed 是否勾选抖音、是否重启过抖音。");
+        }
+        return sb.toString();
     }
 
-    /** 半透明白圆角内容卡片（垂直排列） */
-    private LinearLayout card(float d, int radius) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(CARD_BG);
-        bg.setCornerRadius(radius);
-        card.setBackgroundDrawable(bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(d, 6);
-        card.setLayoutParams(lp);
-        return card;
+    private String readFile(File f) {
+        java.io.BufferedReader r = null;
+        StringBuilder sb = new StringBuilder();
+        try {
+            r = new java.io.BufferedReader(new java.io.InputStreamReader(
+                    new java.io.FileInputStream(f), "UTF-8"));
+            String line;
+            int n = 0;
+            while ((line = r.readLine()) != null && n++ < 800) sb.append(line).append('\n');
+        } catch (Throwable t) {
+            return "(读取失败: " + t + ")";
+        } finally {
+            try { if (r != null) r.close(); } catch (Throwable ignored) {}
+        }
+        return sb.toString();
     }
 
-    /** 分节标题 */
-    private TextView sectionHead(float d, String text) {
-        TextView tv = new TextView(this);
-        tv.setText(text);
-        tv.setTextSize(12);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setTextColor(C_SUB);
-        tv.setPadding(dp(d, 4), dp(d, 18), 0, dp(d, 8));
-        return tv;
+    private String exportLogs() {
+        String name = "dyhide-log-" + new java.text.SimpleDateFormat("yyyyMMdd_HHmmss",
+                java.util.Locale.getDefault()).format(new java.util.Date()) + ".txt";
+        byte[] data;
+        try {
+            data = readAllLogs().getBytes("UTF-8");
+        } catch (Throwable t) {
+            return "导出失败: " + t;
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                android.content.ContentValues v = new android.content.ContentValues();
+                v.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name);
+                v.put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain");
+                v.put(android.provider.MediaStore.Downloads.RELATIVE_PATH,
+                        android.os.Environment.DIRECTORY_DOWNLOADS + "/dyhide");
+                android.net.Uri uri = getContentResolver().insert(
+                        android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                if (uri != null) {
+                    java.io.OutputStream os = getContentResolver().openOutputStream(uri);
+                    if (os != null) {
+                        os.write(data);
+                        os.flush();
+                        os.close();
+                        return "已导出到 Download/dyhide/" + name;
+                    }
+                }
+            } catch (Throwable t) {
+                return "导出失败: " + t;
+            }
+        }
+        try {
+            File ext = getExternalFilesDir(null);
+            File dir = ext == null ? getFilesDir() : ext;
+            File f = new File(dir, name);
+            java.io.FileOutputStream out = new java.io.FileOutputStream(f);
+            out.write(data);
+            out.close();
+            return "已导出到 " + f.getAbsolutePath();
+        } catch (Throwable t) {
+            return "导出失败: " + t;
+        }
     }
 
-    /** 标题 + 说明行 */
-    private LinearLayout infoRow(float d, String title, String desc) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.VERTICAL);
-        row.setPadding(dp(d, 16), dp(d, 13), dp(d, 16), dp(d, 13));
-        TextView t = new TextView(this);
-        t.setText(title);
-        t.setTextSize(15);
-        t.setTypeface(Typeface.DEFAULT_BOLD);
-        t.setTextColor(C_TITLE);
-        row.addView(t);
-        TextView s = new TextView(this);
-        s.setText(desc);
-        s.setTextSize(12);
-        s.setTextColor(C_SUB);
-        s.setPadding(0, dp(d, 5), 0, 0);
-        row.addView(s);
-        return row;
-    }
-
-    /** 细分隔线 */
-    private View divider(float d, int leftMargin) {
-        View v = new View(this);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(DIVIDER);
-        bg.setSize(1, dp(d, 1));
-        v.setBackgroundDrawable(bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(d, 1));
-        lp.leftMargin = leftMargin;
-        lp.rightMargin = leftMargin;
-        v.setLayoutParams(lp);
-        return v;
-    }
-
-    private static int dp(float d, int v) {
-        return (int) (v * d);
+    private void toast(String s) {
+        Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
     }
 }
