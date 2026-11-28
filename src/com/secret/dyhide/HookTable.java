@@ -41,8 +41,8 @@ public final class HookTable {
 
     private static final String[] V_41_0_0 = {
 "aweme.session.ld\tcom.ss.android.ugc.aweme.im.sdk.module.session.rips.list.BaseSessionListAdapter\tLJLILLLLZI|LLD|LL\t2\t会话列表写入(clear this.B + addAll)",
-            "aweme.session.ljl\tcom.ss.android.ugc.aweme.im.sdk.module.session.rips.list.BaseSessionListAdapter\tsetData|justSetData|LJLLLLLL|LJLLILLLL|LJZI\t1\t会话适配器批量设置",
-            "aweme.session.rips\tcom.ss.android.ugc.aweme.im.sdk.module.session.rips.list.RipsSessionListAdapter\tsetData|justSetData|LJLLILLLL|LJZI|LJLLLLLL\t1\tRipsSessionListAdapter 覆写 entry",
+            "aweme.session.ljl\tcom.ss.android.ugc.aweme.im.sdk.module.session.rips.list.BaseSessionListAdapter\tsetData|justSetData|LJLLILLLL|LJZI\t1\t会话适配器批量设置",
+            "aweme.session.rips\tcom.ss.android.ugc.aweme.im.sdk.module.session.rips.list.RipsSessionListAdapter\tsetData|justSetData|LJLLILLLL|LJZI\t1\tRipsSessionListAdapter 覆写 entry（LJLLLLLL 是 TraceLog 参数，勿 hook）",
             "aweme.share.vm\tcom.ss.android.ugc.aweme.im.share.IMSharePanelViewModel\tNF|IA|MD\t1\t分享面板联系人（clear LiveData 后 addAll）",
             "aweme.share.vm.list\tcom.ss.android.ugc.aweme.im.share.IMSharePanelViewModel\tIF|EA|JD\t0\t分享面板取列表（返回 List）",
             "aweme.share.spv2\tcom.ss.android.ugc.aweme.im.sdk.share.panel.viewmodel.SharePanelViewModel\tI8|Mz\t2\t41.0.0 另一条写入路径(List,Z)",

@@ -4,8 +4,8 @@
 #
 # 41.0.0 (410001) 实测：MT 读 smali 交叉确认
 aweme.session.ld	session	com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.BaseSessionListAdapter	LJLILLLLZI|LLD|LL	2	会话列表写入(clear this.B + addAll)
-aweme.session.ljl	session	com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.BaseSessionListAdapter	setData|justSetData|LJLLLLLL|LJLLILLLL|LJZI	1	会话适配器批量设置
-aweme.session.rips	session	com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.RipsSessionListAdapter	setData|justSetData|LJLLILLLL|LJZI|LJLLLLLL	1	RipsSessionListAdapter 覆写 entry
+aweme.session.ljl	session	com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.BaseSessionListAdapter	setData|justSetData|LJLLILLLL|LJZI	1	会话适配器批量设置
+aweme.session.rips	session	com.ss.android.ugc.aweme.im.sdk.module.session.rips.list.RipsSessionListAdapter	setData|justSetData|LJLLILLLL|LJZI	1	RipsSessionListAdapter 覆写 entry（LJLLLLLL 是 TraceLog 参数，勿 hook）
 aweme.share.vm	share	com.ss.android.ugc.aweme.im.share.IMSharePanelViewModel	NF|IA|MD	1	分享面板联系人（clear LiveData 后 addAll）
 aweme.share.vm.list	share	com.ss.android.ugc.aweme.im.share.IMSharePanelViewModel	IF|EA|JD	0	分享面板取列表（返回 List）
 aweme.share.spv2	share	com.ss.android.ugc.aweme.im.sdk.share.panel.viewmodel.SharePanelViewModel	I8|Mz	2	41.0.0 另一条写入路径(List,Z)
